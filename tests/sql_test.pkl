@@ -1,0 +1,85 @@
+module tests.sql_test
+
+import { DbValue } from pickle_database
+import { bindQuestion, bindDollar } from pickle_database.sql
+import { promoteCommand } from pickle_database.mongo
+import { Bson, BsonField } from pickle_database.bson
+
+const MYSQL: int = 1
+const POSTGRES: int = 2
+const SQLITE: int = 3
+
+test fn quotes_are_doubled() {
+    let out = bindQuestion("SELECT ?", [DbValue.Text("O'Reilly")], MYSQL)
+    expect(out).toBe("SELECT 'O''Reilly'")
+}
+
+test fn mysql_backslashes_are_escaped() {
+    let out = bindQuestion("SELECT ?", [DbValue.Text("a\\b")], MYSQL)
+    expect(out).toBe("SELECT 'a\\\\b'")
+}
+
+test fn postgres_backslashes_are_literal() {
+    let out = bindQuestion("SELECT ?", [DbValue.Text("a\\b")], POSTGRES)
+    expect(out).toBe("SELECT 'a\\b'")
+}
+
+test fn injection_text_stays_in_one_literal() {
+    let out = bindQuestion("SELECT ?", [DbValue.Text("x'; DROP TABLE users; --")], SQLITE)
+    expect(out).toBe("SELECT 'x''; DROP TABLE users; --'")
+}
+
+test fn placeholders_inside_strings_are_ignored() {
+    let out = bindQuestion("SELECT '?', ?", [DbValue.Int(7)], SQLITE)
+    expect(out).toBe("SELECT '?', 7")
+}
+
+test fn dollar_binding_uses_indexes() {
+    let out = bindDollar("SELECT $1, $2", [DbValue.Text("a"), DbValue.Int(2)])
+    expect(out).toBe("SELECT 'a', 2")
+}
+
+test fn dollar_binding_skips_dollar_quotes() {
+    let out = bindDollar("SELECT $tag$ $1 $tag$, $1", [DbValue.Text("x")])
+    expect(out).toBe("SELECT $tag$ $1 $tag$, 'x'")
+}
+
+test fn too_few_parameters_is_an_error() {
+    var caught = false
+    try {
+        bindQuestion("SELECT ?, ?", [DbValue.Int(1)], SQLITE)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn too_many_parameters_is_an_error() {
+    var caught = false
+    try {
+        bindQuestion("SELECT 1", [DbValue.Int(1)], SQLITE)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bytes_bind_as_hex() {
+    let out = bindQuestion("SELECT ?", [DbValue.Bytes(bytes("ab"))], POSTGRES)
+    expect(out).toBe("SELECT decode('6162', 'hex')")
+}
+
+test fn null_and_bool_bind() {
+    expect(bindQuestion("SELECT ?", [DbValue.Null], POSTGRES)).toBe("SELECT NULL")
+    expect(bindQuestion("SELECT ?", [DbValue.Bool(true)], POSTGRES)).toBe("SELECT TRUE")
+    expect(bindQuestion("SELECT ?", [DbValue.Bool(false)], MYSQL)).toBe("SELECT 0")
+}
+
+test fn mongo_command_name_is_promoted() {
+    let fields: List<BsonField> = []
+    fields.push(BsonField("filter", Bson.Doc([])))
+    fields.push(BsonField("find", Bson.Str("users")))
+    let ordered = promoteCommand(fields)
+    expect(ordered[0].key).toBe("find")
+    expect(ordered[1].key).toBe("filter")
+}

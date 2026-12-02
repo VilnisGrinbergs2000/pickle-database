@@ -1,0 +1,631 @@
+module pickle_database
+
+// pickle-database: one small database API over five engines.
+//
+// SQL engines use a text protocol and bind parameters by rendering a safe SQL
+// literal. MongoDB uses its document protocol and extended JSON. Every driver
+// returns QueryResult instead of throwing for server-side failures; open()
+// throws a single descriptive string when a connection cannot be established.
+//
+// The package has no dependencies outside the PickleScript standard library.
+// MySQL, MariaDB, and PostgreSQL use TCP (optionally TLS). MongoDB uses the
+// OP_MSG wire protocol. SQLite shells out to the `sqlite3` command-line tool.
+
+import { parseUrl, UrlInfo } from pickle_database.url
+import { MysqlConnection } from pickle_database.mysql
+import { PostgresConnection } from pickle_database.postgres
+import { SqliteConnection } from pickle_database.sqlite
+import { MongoConnection } from pickle_database.mongo
+
+const VERSION: string = "0.1.0"
+
+/// The database engine behind a connection.
+enum DbKind {
+    Mysql
+    Mariadb
+    Postgres
+    Sqlite
+    Mongo
+}
+
+/// One value in a parameter list, row, or result column.
+///
+/// `Bytes` is used for BLOB/BYTEA/binary values. `Json` carries a JSON or
+/// extended-JSON document as text, which keeps MongoDB documents readable
+/// without forcing every SQL row into a variant tree.
+enum DbValue {
+    Null
+    Int(n: int)
+    Float(n: float)
+    Text(s: string)
+    Bool(b: bool)
+    Bytes(b: List<byte>)
+    Json(s: string)
+}
+
+fn kindName(kind: DbKind) -> string {
+    match (kind) {
+        case DbKind.Mysql -> "mysql"
+        case DbKind.Mariadb -> "mariadb"
+        case DbKind.Postgres -> "postgres"
+        case DbKind.Sqlite -> "sqlite"
+        case DbKind.Mongo -> "mongodb"
+    }
+}
+
+fn parseKind(text: string) -> DbKind? {
+    let s = text.trim().toLower()
+    if (s == "mysql") {
+        return DbKind.Mysql
+    }
+    if (s == "mariadb") {
+        return DbKind.Mariadb
+    }
+    if (s == "postgres" || s == "postgresql" || s == "pg") {
+        return DbKind.Postgres
+    }
+    if (s == "sqlite" || s == "sqlite3") {
+        return DbKind.Sqlite
+    }
+    if (s == "mongodb" || s == "mongo") {
+        return DbKind.Mongo
+    }
+    none
+}
+
+/// Render a value for diagnostics and for MongoDB-to-text conversion.
+fn valueText(v: DbValue) -> string {
+    match (v) {
+        case DbValue.Null -> ""
+        case DbValue.Int(n) -> str(n)
+        case DbValue.Float(n) -> str(n)
+        case DbValue.Text(s) -> s
+        case DbValue.Bool(b) -> str(b)
+        case DbValue.Bytes(b) -> str(b)
+        case DbValue.Json(s) -> s
+    }
+}
+
+fn valueTypeName(v: DbValue) -> string {
+    match (v) {
+        case DbValue.Null -> "null"
+        case DbValue.Int(_) -> "int"
+        case DbValue.Float(_) -> "float"
+        case DbValue.Text(_) -> "text"
+        case DbValue.Bool(_) -> "bool"
+        case DbValue.Bytes(_) -> "bytes"
+        case DbValue.Json(_) -> "json"
+    }
+}
+
+fn valueIsNull(v: DbValue) -> bool {
+    match (v) {
+        case DbValue.Null -> true
+        case _ -> false
+    }
+}
+
+fn parseIntOpt(text: string) -> int? {
+    let s = text.trim()
+    if (len(s) == 0) {
+        return none
+    }
+    var i = 0
+    var sign = 1
+    if (s[0] == '-') {
+        sign = -1
+        i = 1
+    } else if (s[0] == '+') {
+        i = 1
+    }
+    if (i >= len(s)) {
+        return none
+    }
+    var value = 0
+    var digits = 0
+    while (i < len(s)) {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            return none
+        }
+        value = value * 10 + (c - 0x30)
+        digits = digits + 1
+        i = i + 1
+    }
+    if (digits == 0) {
+        return none
+    }
+    value * sign
+}
+
+fn parseFloatOpt(text: string) -> float? {
+    // The stdlib has no string-to-float parser. This accepts the common
+    // decimal/exponent form; anything else is reported as absent.
+    let s = text.trim()
+    if (len(s) == 0) {
+        return none
+    }
+    var i = 0
+    var sign = 1.0
+    if (s[0] == '-') {
+        sign = -1.0
+        i = 1
+    } else if (s[0] == '+') {
+        i = 1
+    }
+    var whole = 0.0
+    var frac = 0.0
+    var scale = 1.0
+    var digits = 0
+    while (i < len(s) && s[i] != '.' && s[i] != 'e' && s[i] != 'E') {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            return none
+        }
+        whole = whole * 10.0 + (c - 0x30) as float
+        digits = digits + 1
+        i = i + 1
+    }
+    if (i < len(s) && s[i] == '.') {
+        i = i + 1
+        while (i < len(s) && s[i] != 'e' && s[i] != 'E') {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                return none
+            }
+            scale = scale * 10.0
+            frac = frac * 10.0 + (c - 0x30) as float
+            digits = digits + 1
+            i = i + 1
+        }
+    }
+    var exp = 0
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
+        i = i + 1
+        var esign = 1
+        if (i < len(s) && s[i] == '-') {
+            esign = -1
+            i = i + 1
+        } else if (i < len(s) && s[i] == '+') {
+            i = i + 1
+        }
+        if (i >= len(s)) {
+            return none
+        }
+        while (i < len(s)) {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                return none
+            }
+            exp = exp * 10 + (c - 0x30)
+            i = i + 1
+        }
+        exp = exp * esign
+    }
+    if (digits == 0) {
+        return none
+    }
+    var value = (whole + frac / scale) * sign
+    if (exp > 0) {
+        var k = 0
+        while (k < exp) {
+            value = value * 10.0
+            k = k + 1
+        }
+    } else if (exp < 0) {
+        var k = 0
+        while (k < -exp) {
+            value = value / 10.0
+            k = k + 1
+        }
+    }
+    value
+}
+
+/// A column in a result set.
+class Column {
+    var name: string
+    var type_name: string
+    var index: int
+
+    constructor(name: string, type_name: string, index: int) {
+        this.name = name
+        this.type_name = type_name
+        this.index = index
+    }
+}
+
+/// One returned row. `names` and `values` are parallel and keep driver order.
+class Row {
+    var names: List<string>
+    var values: List<DbValue>
+
+    constructor(names: List<string>, values: List<DbValue>) {
+        this.names = names
+        this.values = values
+    }
+
+    fn get(name: string) -> DbValue {
+        var i = 0
+        while (i < len(this.names)) {
+            if (this.names[i] == name) {
+                return this.values[i]
+            }
+            i = i + 1
+        }
+        DbValue.Null
+    }
+
+    fn has(name: string) -> bool {
+        var i = 0
+        while (i < len(this.names)) {
+            if (this.names[i] == name) {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    fn at(index: int) -> DbValue {
+        this.values[index]
+    }
+
+    fn len() -> int {
+        len(this.values)
+    }
+
+    fn text(name: string) -> string? {
+        match (this.get(name)) {
+            case DbValue.Null -> none
+            case v -> valueText(v)
+        }
+    }
+
+    fn textOr(name: string, fallback: string) -> string {
+        this.text(name).unwrapOr(fallback)
+    }
+
+    fn intVal(name: string) -> int? {
+        match (this.get(name)) {
+            case DbValue.Int(n) -> n
+            case DbValue.Float(n) -> n as int
+            case DbValue.Bool(b) -> if (b) { 1 } else { 0 }
+            case DbValue.Text(s) -> parseIntOpt(s)
+            case _ -> none
+        }
+    }
+
+    fn intOr(name: string, fallback: int) -> int {
+        this.intVal(name).unwrapOr(fallback)
+    }
+
+    fn floatVal(name: string) -> float? {
+        match (this.get(name)) {
+            case DbValue.Float(n) -> n
+            case DbValue.Int(n) -> n as float
+            case DbValue.Text(s) -> parseFloatOpt(s)
+            case _ -> none
+        }
+    }
+
+    fn floatOr(name: string, fallback: float) -> float {
+        this.floatVal(name).unwrapOr(fallback)
+    }
+
+    fn boolVal(name: string) -> bool? {
+        match (this.get(name)) {
+            case DbValue.Bool(b) -> b
+            case DbValue.Int(n) -> n != 0
+            case DbValue.Text(s) -> {
+                let t = s.trim().toLower()
+                if (t == "true" || t == "t" || t == "1" || t == "yes") {
+                    return true
+                }
+                if (t == "false" || t == "f" || t == "0" || t == "no") {
+                    return false
+                }
+                none
+            }
+            case _ -> none
+        }
+    }
+
+    fn bytesVal(name: string) -> List<byte>? {
+        match (this.get(name)) {
+            case DbValue.Bytes(b) -> b
+            case DbValue.Text(s) -> bytes(s)
+            case _ -> none
+        }
+    }
+
+    fn jsonVal(name: string) -> string? {
+        match (this.get(name)) {
+            case DbValue.Json(s) -> s
+            case DbValue.Text(s) -> s
+            case _ -> none
+        }
+    }
+
+    fn toMap() -> Map<string, DbValue> {
+        let out = Map<string, DbValue>()
+        var i = 0
+        while (i < len(this.names)) {
+            out[this.names[i]] = this.values[i]
+            i = i + 1
+        }
+        out
+    }
+}
+
+/// The result of one statement or query.
+///
+/// Server-side errors are values. `ok == false` and `error` describes the
+/// failure. `requireOk()` throws when a caller prefers exceptions.
+class QueryResult {
+    var ok: bool
+    var columns: List<Column>
+    var rows: List<Row>
+    var affected: int
+    var last_id: int
+    var error: string
+    var error_code: string
+    var elapsed_ms: int
+
+    constructor(ok: bool, columns: List<Column>, rows: List<Row>, affected: int, last_id: int, error: string, error_code: string, elapsed_ms: int) {
+        this.ok = ok
+        this.columns = columns
+        this.rows = rows
+        this.affected = affected
+        this.last_id = last_id
+        this.error = error
+        this.error_code = error_code
+        this.elapsed_ms = elapsed_ms
+    }
+
+    static fn succeed() -> QueryResult {
+        QueryResult(true, [], [], 0, 0, "", "", 0)
+    }
+
+    static fn changed(count: int, lastId: int) -> QueryResult {
+        QueryResult(true, [], [], count, lastId, "", "", 0)
+    }
+
+    static fn fail(message: string) -> QueryResult {
+        QueryResult(false, [], [], 0, 0, message, "", 0)
+    }
+
+    static fn failCode(message: string, code: string) -> QueryResult {
+        QueryResult(false, [], [], 0, 0, message, code, 0)
+    }
+
+    fn isOk() -> bool {
+        this.ok
+    }
+
+    fn count() -> int {
+        len(this.rows)
+    }
+
+    fn first() -> Row? {
+        if (len(this.rows) == 0) {
+            return none
+        }
+        this.rows[0]
+    }
+
+    fn columnNames() -> List<string> {
+        let out: List<string> = []
+        for (c in this.columns) {
+            out.push(c.name)
+        }
+        out
+    }
+
+    fn requireOk() -> QueryResult {
+        if (!this.ok) {
+            throw this.error
+        }
+        this
+    }
+}
+
+/// A parsed connection URL plus driver options.
+///
+/// Call `parseConfig` or use `open`; the fields are public because PickleScript
+/// does not enforce visibility and custom drivers need to read them.
+class DbConfig {
+    var raw: string = ""
+    var scheme: string = ""
+    var kind: DbKind = DbKind.Sqlite
+    var host: string = "127.0.0.1"
+    var port: int = 0
+    var user: string = ""
+    var password: string = ""
+    var database: string = ""
+    var path: string = ""
+    var auth_source: string = "admin"
+    var application_name: string = "pickle-database"
+    var tls: bool = false
+    var tls_verify: bool = true
+    var timeout_ms: int = 10000
+    var binary: string = "sqlite3"
+    var options: Map<string, string> = Map<string, string>()
+}
+
+fn containsNul(text: string) -> bool {
+    for (b in bytes(text)) {
+        if ((b as int) == 0) {
+            return true
+        }
+    }
+    false
+}
+
+fn rejectNul(label: string, text: string) {
+    if (containsNul(text)) {
+        throw label + " must not contain a NUL byte"
+    }
+}
+
+fn optionBool(cfg: DbConfig, key: string, fallback: bool) -> bool {
+    if (!cfg.options.has(key)) {
+        return fallback
+    }
+    let v = cfg.options[key].trim().toLower()
+    v == "1" || v == "true" || v == "yes" || v == "on" || v == "require" || v == "required" || v == "verify-ca" || v == "verify-full"
+}
+
+/// Parse a driver URL into a DbConfig. Throws on malformed input.
+fn parseConfig(url: string) -> DbConfig {
+    let info = parseUrl(url)
+    if (!info.ok) {
+        throw info.error
+    }
+    let cfg = DbConfig()
+    cfg.raw = url
+    cfg.scheme = info.scheme.toLower()
+    cfg.user = info.user
+    cfg.password = info.password
+    cfg.host = info.host
+    cfg.port = info.port
+    cfg.database = info.database
+    cfg.path = info.path
+    cfg.options = info.options
+    rejectNul("user", cfg.user)
+    rejectNul("password", cfg.password)
+    rejectNul("database", cfg.database)
+    rejectNul("host", cfg.host)
+    rejectNul("path", cfg.path)
+    if (cfg.scheme == "mysql") {
+        cfg.kind = DbKind.Mysql
+        if (cfg.port == 0) { cfg.port = 3306 }
+    } else if (cfg.scheme == "mariadb") {
+        cfg.kind = DbKind.Mariadb
+        if (cfg.port == 0) { cfg.port = 3306 }
+    } else if (cfg.scheme == "postgres" || cfg.scheme == "postgresql" || cfg.scheme == "pg") {
+        cfg.kind = DbKind.Postgres
+        if (cfg.port == 0) { cfg.port = 5432 }
+    } else if (cfg.scheme == "sqlite" || cfg.scheme == "sqlite3") {
+        cfg.kind = DbKind.Sqlite
+        if (cfg.database != "") {
+            cfg.path = cfg.database
+        }
+    } else if (cfg.scheme == "mongodb" || cfg.scheme == "mongo") {
+        cfg.kind = DbKind.Mongo
+        if (cfg.port == 0) { cfg.port = 27017 }
+    } else {
+        throw "unsupported database scheme: " + cfg.scheme
+    }
+    if (info.options.has("authsource")) {
+        cfg.auth_source = info.options["authsource"]
+    } else if (info.options.has("auth_source")) {
+        cfg.auth_source = info.options["auth_source"]
+    }
+    rejectNul("authSource", cfg.auth_source)
+    if (info.options.has("application_name")) {
+        cfg.application_name = info.options["application_name"]
+        rejectNul("application_name", cfg.application_name)
+    }
+    if (info.options.has("timeout_ms")) {
+        let t = parseIntOpt(info.options["timeout_ms"]).unwrapOr(cfg.timeout_ms)
+        if (t > 0) { cfg.timeout_ms = t }
+    } else if (info.options.has("connect_timeout")) {
+        let t = parseIntOpt(info.options["connect_timeout"]).unwrapOr(10)
+        if (t > 0) { cfg.timeout_ms = t * 1000 }
+    }
+    var ssl_mode = ""
+    if (info.options.has("sslmode")) {
+        ssl_mode = info.options["sslmode"].toLower()
+    } else if (info.options.has("ssl-mode")) {
+        ssl_mode = info.options["ssl-mode"].toLower()
+    } else if (info.options.has("ssl_mode")) {
+        ssl_mode = info.options["ssl_mode"].toLower()
+    }
+    if (ssl_mode != "") {
+        if (ssl_mode == "disable" || ssl_mode == "disabled" || ssl_mode == "off" || ssl_mode == "false") {
+            cfg.tls = false
+        } else {
+            cfg.tls = true
+            cfg.tls_verify = ssl_mode == "verify-ca" || ssl_mode == "verify-full" || ssl_mode == "verify_identity"
+        }
+    }
+    cfg.tls = optionBool(cfg, "tls", cfg.tls)
+    cfg.tls = optionBool(cfg, "ssl", cfg.tls)
+    if (info.options.has("tls") || info.options.has("ssl")) {
+        let raw_tls = info.options.getOr("tls", info.options.getOr("ssl", "")).toLower()
+        if (raw_tls == "false" || raw_tls == "0" || raw_tls == "off" || raw_tls == "disable") {
+            cfg.tls = false
+        }
+    }
+    if (info.options.has("tls_verify")) {
+        cfg.tls_verify = optionBool(cfg, "tls_verify", true)
+    }
+    if (info.options.has("ssl_verify")) {
+        cfg.tls_verify = optionBool(cfg, "ssl_verify", true)
+    }
+    cfg
+}
+
+/// A live database connection. Drivers implement this interface.
+interface Connection {
+    fn query(sql: string) -> QueryResult
+    fn queryParams(sql: string, params: List<DbValue>) -> QueryResult
+    fn execute(sql: string) -> QueryResult
+    fn executeParams(sql: string, params: List<DbValue>) -> QueryResult
+    fn begin() -> QueryResult
+    fn commit() -> QueryResult
+    fn rollback() -> QueryResult
+    fn ping() -> bool
+    fn close()
+    fn isOpen() -> bool
+    fn serverVersion() -> string
+    fn kind() -> DbKind
+}
+
+/// Open a connection. Throws a descriptive string on failure.
+fn open(url: string) -> Connection {
+    let cfg = parseConfig(url)
+    if (cfg.kind == DbKind.Mysql || cfg.kind == DbKind.Mariadb) {
+        return MysqlConnection.open(cfg)
+    }
+    if (cfg.kind == DbKind.Postgres) {
+        return PostgresConnection.open(cfg)
+    }
+    if (cfg.kind == DbKind.Sqlite) {
+        return SqliteConnection.open(cfg)
+    }
+    if (cfg.kind == DbKind.Mongo) {
+        return MongoConnection.open(cfg)
+    }
+    throw "unsupported database scheme: " + cfg.scheme
+}
+
+/// Optional form of `open`. Network and configuration failures become `none`.
+fn tryOpen(url: string) -> Connection? {
+    var conn: Connection? = none
+    try {
+        conn = open(url)
+    } catch (e) {
+        conn = none
+    }
+    conn
+}
+
+fn queryOne(conn: Connection, sql: string) -> Row? {
+    let r = conn.query(sql)
+    if (!r.ok) {
+        throw r.error
+    }
+    r.first()
+}
+
+fn queryValue(conn: Connection, sql: string) -> DbValue {
+    let row = queryOne(conn, sql)
+    if (let some(r) = row) {
+        if (r.len() > 0) {
+            return r.at(0)
+        }
+    }
+    DbValue.Null
+}

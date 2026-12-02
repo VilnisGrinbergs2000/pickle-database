@@ -1,0 +1,29 @@
+// MongoDB: commands are JSON documents. `$db` comes from the URL.
+//
+//   pklc run examples/mongodb.pkl
+
+import { open } from pickle_database
+
+fn main() {
+    let conn = open("mongodb://app:secret@127.0.0.1:27017/shop?authSource=admin")
+
+    conn.execute("{{\"drop\":\"users\"}}")
+    let inserted = conn.execute("{{\"insert\":\"users\",\"documents\":[{{\"name\":\"Ada\",\"age\":36}},{{\"name\":\"Grace\",\"age\":45}}]}}")
+    println("inserted: " + str(inserted.affected))
+
+    let rows = conn.query("{{\"find\":\"users\",\"filter\":{{\"age\":{{\"$gt\":30}}}},\"sort\":{{\"age\":1}}}}")
+    for (row in rows.rows) {
+        println(row.textOr("name", "") + " " + str(row.intOr("age", 0)))
+    }
+
+    let updated = conn.execute("{{\"update\":\"users\",\"updates\":[{{\"q\":{{\"name\":\"Ada\"}},\"u\":{{\"$set\":{{\"age\":37}}}}}}]}}")
+    println("updated: " + str(updated.affected))
+
+    // `query` follows the cursor, so all documents are returned even when the
+    // server sends them in several batches.
+    let all = conn.query("{{\"find\":\"users\",\"batchSize\":1}}")
+    println("documents: " + str(all.count()))
+
+    conn.execute("{{\"delete\":\"users\",\"deletes\":[{{\"q\":{{}},\"limit\":0}}]}}")
+    conn.close()
+}

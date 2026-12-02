@@ -1,0 +1,180 @@
+module tests.live_test
+
+// Integration tests. They run only when `tests/live.env` exists and the
+// relevant server or tool is reachable, so `pklc test` is safe on a machine
+// without databases. Copy `tests/live.env.example` to `tests/live.env` and
+// fill in URLs you control.
+
+import { File } from std.fs
+import { open, tryOpen, DbValue } from pickle_database
+
+fn trim(text: string) -> string {
+    var start = 0
+    var end = len(text)
+    while (start < end) {
+        let c = text[start] as int
+        if (c == 0x20 || c == 0x09) {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while (end > start) {
+        let c = text[end - 1] as int
+        if (c == 0x20 || c == 0x09 || c == 0x0D) {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    text.substring(start, end)
+}
+
+fn loadLive() -> Map<string, string> {
+    let out = Map<string, string>()
+    let file = File("tests/live.env")
+    if (!file.exists()) {
+        return out
+    }
+    let text = file.read()
+    if (let some(content) = text) {
+        for (line in content.split("\n")) {
+            let t = trim(line)
+            if (t == "" || t.startsWith("#")) {
+                continue
+            }
+            let eq = t.indexOf("=").unwrapOr(-1)
+            if (eq > 0) {
+                out[trim(t.substring(0, eq))] = trim(t.substring(eq + 1, len(t)))
+            }
+        }
+    }
+    out
+}
+
+fn openOrSkip(url: string) -> Connection? {
+    if (url == "") {
+        return none
+    }
+    tryOpen(url)
+}
+
+test fn postgres_live() {
+    let live = loadLive()
+    let url = live.getOr("POSTGRES_URL", "")
+    let maybe = openOrSkip(url)
+    if (let some(conn) = maybe) {
+        expect(conn.ping()).toBe(true)
+        expect(conn.serverVersion() != "").toBe(true)
+        let setup = conn.execute("DROP TABLE IF EXISTS pickle_database_live")
+        expect(setup.ok).toBe(true)
+        expect(conn.execute("CREATE TABLE pickle_database_live (id serial primary key, name text, payload bytea)").ok).toBe(true)
+        expect(conn.begin().ok).toBe(true)
+        let ins = conn.executeParams("INSERT INTO pickle_database_live (name, payload) VALUES ($1, $2)", [DbValue.Text("ada"), DbValue.Bytes(bytes("xyz"))])
+        expect(ins.ok).toBe(true)
+        expect(conn.rollback().ok).toBe(true)
+        expect(conn.query("SELECT count(*) AS n FROM pickle_database_live").rows[0].intOr("n", -1)).toBe(0)
+        let ins2 = conn.executeParams("INSERT INTO pickle_database_live (name, payload) VALUES ($1, $2)", [DbValue.Text("grace"), DbValue.Bytes(bytes("abc"))])
+        expect(ins2.ok).toBe(true)
+        expect(ins2.affected).toBe(1)
+        let rows = conn.query("SELECT id, name, payload FROM pickle_database_live ORDER BY id")
+        expect(rows.ok).toBe(true)
+        expect(rows.count()).toBe(1)
+        expect(rows.rows[0].textOr("name", "")).toBe("grace")
+        expect(len(rows.rows[0].bytesVal("payload").unwrapOr(bytes("")))).toBe(3)
+        let bad = conn.query("SELECT * FROM pickle_database_missing_table")
+        expect(bad.ok).toBe(false)
+        expect(bad.error.contains("missing_table")).toBe(true)
+        conn.close()
+    }
+}
+
+test fn mariadb_live() {
+    let live = loadLive()
+    let url = live.getOr("MARIADB_URL", "")
+    let maybe = openOrSkip(url)
+    if (let some(conn) = maybe) {
+        expect(conn.ping()).toBe(true)
+        expect(conn.serverVersion() != "").toBe(true)
+        expect(conn.execute("DROP TABLE IF EXISTS pickle_database_live").ok).toBe(true)
+        expect(conn.execute("CREATE TABLE pickle_database_live (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64), payload VARBINARY(16))").ok).toBe(true)
+        expect(conn.begin().ok).toBe(true)
+        let ins = conn.executeParams("INSERT INTO pickle_database_live (name, payload) VALUES (?, ?)", [DbValue.Text("ada"), DbValue.Bytes(bytes("xyz"))])
+        expect(ins.ok).toBe(true)
+        expect(conn.rollback().ok).toBe(true)
+        expect(conn.query("SELECT count(*) AS n FROM pickle_database_live").rows[0].intOr("n", -1)).toBe(0)
+        let ins2 = conn.executeParams("INSERT INTO pickle_database_live (name, payload) VALUES (?, ?)", [DbValue.Text("grace"), DbValue.Bytes(bytes("abc"))])
+        expect(ins2.ok).toBe(true)
+        expect(ins2.affected).toBe(1)
+        expect(ins2.last_id > 0).toBe(true)
+        let rows = conn.query("SELECT id, name, payload FROM pickle_database_live ORDER BY id")
+        expect(rows.ok).toBe(true)
+        expect(rows.count()).toBe(1)
+        expect(rows.rows[0].textOr("name", "")).toBe("grace")
+        expect(len(rows.rows[0].bytesVal("payload").unwrapOr(bytes("")))).toBe(3)
+        let bad = conn.query("SELECT * FROM pickle_database_missing_table")
+        expect(bad.ok).toBe(false)
+        conn.close()
+    }
+}
+
+test fn sqlite_live() {
+    let live = loadLive()
+    let path = live.getOr("SQLITE_PATH", "")
+    if (path == "") {
+        return
+    }
+    let maybe = openOrSkip("sqlite:///" + path)
+    if (let some(conn) = maybe) {
+        expect(conn.ping()).toBe(true)
+        expect(conn.execute("DROP TABLE IF EXISTS pickle_database_live").ok).toBe(true)
+        expect(conn.execute("CREATE TABLE pickle_database_live (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, payload BLOB)").ok).toBe(true)
+        let ins = conn.executeParams("INSERT INTO pickle_database_live (name, payload) VALUES (?, ?)", [DbValue.Text("ada"), DbValue.Bytes(bytes("xyz"))])
+        expect(ins.ok).toBe(true)
+        expect(ins.affected).toBe(1)
+        expect(ins.last_id).toBe(1)
+        let rows = conn.query("SELECT id, name, payload FROM pickle_database_live ORDER BY id")
+        expect(rows.count()).toBe(1)
+        expect(rows.rows[0].intOr("id", 0)).toBe(1)
+        expect(rows.rows[0].textOr("name", "")).toBe("ada")
+        expect(len(rows.rows[0].bytesVal("payload").unwrapOr(bytes("")))).toBe(3)
+        let attack = conn.executeParams("INSERT INTO pickle_database_live (name) VALUES (?)", [DbValue.Text("x\n.shell calc.exe")])
+        expect(attack.ok).toBe(false)
+        conn.close()
+    }
+}
+
+test fn mongodb_live() {
+    let live = loadLive()
+    let url = live.getOr("MONGODB_URL", "")
+    let maybe = openOrSkip(url)
+    if (let some(conn) = maybe) {
+        expect(conn.ping()).toBe(true)
+        expect(conn.serverVersion() != "").toBe(true)
+        conn.execute("{{\"drop\":\"pickle_database_live\"}}")
+        let inserted = conn.execute("{{\"insert\":\"pickle_database_live\",\"documents\":[{{\"name\":\"ada\",\"age\":36}},{{\"name\":\"grace\",\"age\":45}}]}}")
+        expect(inserted.ok).toBe(true)
+        expect(inserted.affected).toBe(2)
+        let found = conn.query("{{\"find\":\"pickle_database_live\",\"filter\":{{\"name\":\"ada\"}}}}")
+        expect(found.ok).toBe(true)
+        expect(found.count()).toBe(1)
+        expect(found.rows[0].textOr("name", "")).toBe("ada")
+        expect(found.rows[0].intOr("age", 0)).toBe(36)
+        let updated = conn.execute("{{\"update\":\"pickle_database_live\",\"updates\":[{{\"q\":{{\"name\":\"ada\"}},\"u\":{{\"$set\":{{\"age\":37}}}}}}]}}")
+        expect(updated.ok).toBe(true)
+        expect(updated.affected).toBe(1)
+        let after = conn.query("{{\"find\":\"pickle_database_live\",\"filter\":{{\"name\":\"ada\"}}}}")
+        expect(after.rows[0].intOr("age", 0)).toBe(37)
+        // More documents than one batch, so the driver must follow the cursor.
+        let bulk = conn.execute("{{\"insert\":\"pickle_database_live\",\"documents\":[{{\"tag\":1}},{{\"tag\":2}},{{\"tag\":3}},{{\"tag\":4}},{{\"tag\":5}}]}}")
+        expect(bulk.ok).toBe(true)
+        let paged = conn.query("{{\"find\":\"pickle_database_live\",\"filter\":{{\"tag\":{{\"$exists\":true}}}},\"batchSize\":2}}")
+        expect(paged.count()).toBe(5)
+        let removed = conn.execute("{{\"delete\":\"pickle_database_live\",\"deletes\":[{{\"q\":{{}},\"limit\":0}}]}}")
+        expect(removed.ok).toBe(true)
+        expect(removed.affected).toBe(7)
+        let empty = conn.query("{{\"find\":\"pickle_database_live\"}}")
+        expect(empty.count()).toBe(0)
+        conn.close()
+    }
+}

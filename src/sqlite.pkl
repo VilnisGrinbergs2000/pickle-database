@@ -1,0 +1,324 @@
+module pickle_database.sqlite
+
+// SQLite driver built on the `sqlite3` command-line shell.
+//
+// PickleScript has no C FFI and no persistent subprocess stdio, so each call
+// starts one `sqlite3 -json` process. Consequences, documented in the README:
+//   * transactions cannot span calls (begin/commit/rollback report an error);
+//   * `last_insert_rowid()` is read in the same process as the statement;
+//   * JSON output means integers pass through a float, so values above 2^53
+//     lose precision, and column order follows the host map.
+//
+// Statements are fed on stdin, so no shell quoting is involved.
+
+import { Proc, Result } from std.process
+import { parse, stringify, Json } from std.json
+import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection } from pickle_database
+import { bindQuestion } from pickle_database.sql
+
+/// The sqlite3 shell treats a line beginning with '.' as a dot-command, and
+/// dot-commands such as `.shell`, `.load`, and `.import` run programs. The
+/// driver feeds SQL over stdin, so such lines must never reach the shell.
+/// `-safe` disables dot-commands too; this is defence in depth for older
+/// shells that do not support `-safe`.
+fn containsDotCommand(sql: string) -> bool {
+    for (line in sql.split("\n")) {
+        let trimmed = line.trim()
+        if (trimmed.startsWith(".")) {
+            return true
+        }
+    }
+    false
+}
+
+fn splitArrays(text: string) -> List<string> {
+    // Split a stream of concatenated top-level JSON arrays. The sqlite3 shell
+    // prints one array per statement when -json is active.
+    let out: List<string> = []
+    let src = bytes(text)
+    var depth = 0
+    var start = -1
+    var inString = false
+    var escaped = false
+    var i = 0
+    while (i < len(src)) {
+        let c = src[i] as int
+        if (start < 0) {
+            if (c == 0x5B) {
+                start = i
+                depth = 1
+                inString = false
+                escaped = false
+            }
+            i = i + 1
+            continue
+        }
+        if (inString) {
+            if (escaped) {
+                escaped = false
+            } else if (c == 0x5C) {
+                escaped = true
+            } else if (c == 0x22) {
+                inString = false
+            }
+            i = i + 1
+            continue
+        }
+        if (c == 0x22) {
+            inString = true
+        } else if (c == 0x5B || c == 0x7B) {
+            depth = depth + 1
+        } else if (c == 0x5D || c == 0x7D) {
+            depth = depth - 1
+            if (depth == 0) {
+                out.push(str(src.slice(start, i + 1)))
+                start = -1
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn jsonValueToDb(v: Json) -> DbValue {
+    match (v) {
+        case Json.JNull -> DbValue.Null
+        case Json.JBool(b) -> DbValue.Bool(b)
+        case Json.JNum(n) -> {
+            let asInt = n as int
+            if ((asInt as float) == n && n > -9007199254740992.0 && n < 9007199254740992.0) {
+                DbValue.Int(asInt)
+            } else {
+                DbValue.Float(n)
+            }
+        }
+        case Json.JStr(s) -> DbValue.Text(s)
+        case other -> DbValue.Json(stringify(other))
+    }
+}
+
+fn rowFromJson(v: Json) -> Row? {
+    match (v) {
+        case Json.JObj(fields) -> {
+            let names: List<string> = []
+            let values: List<DbValue> = []
+            for ((key, value) in fields) {
+                names.push(key)
+                values.push(jsonValueToDb(value))
+            }
+            Row(names, values)
+        }
+        case _ -> none
+    }
+}
+
+class SqliteConnection implements Connection {
+    var cfg: DbConfig
+    var is_open: bool = true
+    var version: string = ""
+
+    constructor(cfg: DbConfig) {
+        this.cfg = cfg
+    }
+
+    static fn open(cfg: DbConfig) -> SqliteConnection {
+        if (cfg.path == "") {
+            throw "SQLite: no database path in URL"
+        }
+        if (cfg.path.startsWith("-")) {
+            // The path is passed as a bare argv element. A name that starts
+            // with '-' could be parsed as a sqlite3 option.
+            throw "SQLite: database path must not start with '-'"
+        }
+        let self = SqliteConnection(cfg)
+        let probe = self.runProcess("SELECT sqlite_version();")
+        if (!probe.ok()) {
+            let err = probe.stderr().trim()
+            if (err == "") {
+                throw "SQLite: could not run '" + cfg.binary + "' (is the sqlite3 shell installed?)"
+            }
+            throw "SQLite: " + err
+        }
+        self.version = self.extractVersion(probe.stdout())
+        self
+    }
+
+    fn extractVersion(text: string) -> string {
+        let arrays = splitArrays(text)
+        if (len(arrays) == 0) {
+            return ""
+        }
+        let parsed = parse(arrays[0])
+        if (let some(value) = parsed) {
+            match (value) {
+                case Json.JArr(items) -> {
+                    if (len(items) > 0) {
+                        match (items[0]) {
+                            case Json.JObj(fields) -> {
+                                for ((key, value) in fields) {
+                                    match (value) {
+                                        case Json.JStr(s) -> {
+                                            return s
+                                        }
+                                        case _ -> {}
+                                    }
+                                }
+                            }
+                            case _ -> {}
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        ""
+    }
+
+    fn runProcess(sql: string) -> Result {
+        // The trailing SELECT runs in the same connection, so changes() and
+        // last_insert_rowid() describe the statement above.
+        var script = ""
+        if (this.cfg.timeout_ms > 0) {
+            // `.timeout` is a shell directive, not SQL, so it produces no
+            // result array. The value is an int from the config, so it cannot
+            // carry a dot-command.
+            script = script + ".timeout " + str(this.cfg.timeout_ms) + "\n"
+        }
+        script = script + sql.trim()
+        if (!script.endsWith(";")) {
+            script = script + ";"
+        }
+        script = script + "\nSELECT changes() AS \"__changes\", last_insert_rowid() AS \"__last_id\";\n"
+        // -safe disables dot-commands, extension loading, and other shell
+        // escape hatches. -batch stops prompts; -bail stops at the first
+        // error instead of continuing with a partial script.
+        let proc = Proc([this.cfg.binary, "-safe", "-batch", "-bail", "-json", this.cfg.path])
+        proc.withStdin(bytes(script))
+        if (this.cfg.timeout_ms > 0) {
+            proc.withTimeout(this.cfg.timeout_ms)
+        }
+        proc.run()
+    }
+
+    fn run(sql: string) -> QueryResult {
+        if (!this.is_open) {
+            return QueryResult.fail("SQLite: connection is closed")
+        }
+        if (containsDotCommand(sql)) {
+            return QueryResult.fail("SQLite: dot-commands are not allowed in SQL text")
+        }
+        let result = this.runProcess(sql)
+        if (!result.ok()) {
+            var message = result.stderr().trim()
+            if (message == "") {
+                if (!result.timedOut()) {
+                    return QueryResult.fail("SQLite: statement failed (the sqlite3 shell may be missing)")
+                }
+                message = "timed out"
+            }
+            return QueryResult.fail("SQLite: " + message)
+        }
+        let arrays = splitArrays(result.stdout())
+        if (len(arrays) == 0) {
+            return QueryResult.succeed()
+        }
+        var affected = 0
+        var lastId = 0
+        // The final array is the changes()/last_insert_rowid() probe.
+        let probeText = arrays[len(arrays) - 1]
+        let probe = parse(probeText)
+        if (let some(probeValue) = probe) {
+            match (probeValue) {
+                case Json.JArr(items) -> {
+                    if (len(items) > 0) {
+                        if (let some(row) = rowFromJson(items[0])) {
+                            affected = row.intOr("__changes", affected)
+                            lastId = row.intOr("__last_id", lastId)
+                        }
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        let dataArrays = if (len(arrays) > 1) { arrays.slice(0, len(arrays) - 1) } else { arrays }
+        let rows: List<Row> = []
+        var columns: List<Column> = []
+        var names: List<string> = []
+        var first = true
+        for (chunk in dataArrays) {
+            let parsed = parse(chunk)
+            if (let some(parsedValue) = parsed) {
+                match (parsedValue) {
+                    case Json.JArr(items) -> {
+                        for (item in items) {
+                            if (let some(row) = rowFromJson(item)) {
+                                if (first) {
+                                    names = row.names
+                                    var idx = 0
+                                    for (n in row.names) {
+                                        columns.push(Column(n, "any", idx))
+                                        idx = idx + 1
+                                    }
+                                    first = false
+                                }
+                                rows.push(row)
+                            }
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        QueryResult(true, columns, rows, affected, lastId, "", "", 0)
+    }
+
+    fn query(sql: string) -> QueryResult {
+        this.run(sql)
+    }
+
+    fn queryParams(sql: string, params: List<DbValue>) -> QueryResult {
+        let bound = bindQuestion(sql, params, 3)
+        this.run(bound)
+    }
+
+    fn execute(sql: string) -> QueryResult {
+        this.run(sql)
+    }
+
+    fn executeParams(sql: string, params: List<DbValue>) -> QueryResult {
+        let bound = bindQuestion(sql, params, 3)
+        this.run(bound)
+    }
+
+    fn begin() -> QueryResult {
+        QueryResult.fail("SQLite: transactions cannot span calls because each statement runs in its own sqlite3 process; include BEGIN and COMMIT in one statement string instead")
+    }
+
+    fn commit() -> QueryResult {
+        QueryResult.fail("SQLite: transactions cannot span calls; include BEGIN and COMMIT in one statement string instead")
+    }
+
+    fn rollback() -> QueryResult {
+        QueryResult.fail("SQLite: transactions cannot span calls; include BEGIN and COMMIT in one statement string instead")
+    }
+
+    fn ping() -> bool {
+        this.is_open && this.run("SELECT 1").ok
+    }
+
+    fn close() {
+        this.is_open = false
+    }
+
+    fn isOpen() -> bool {
+        this.is_open
+    }
+
+    fn serverVersion() -> string {
+        this.version
+    }
+
+    fn kind() -> DbKind {
+        DbKind.Sqlite
+    }
+}

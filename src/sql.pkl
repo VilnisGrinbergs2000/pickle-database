@@ -1,0 +1,330 @@
+module pickle_database.sql
+
+// SQL literal rendering and parameter binding.
+//
+// The wire protocols use the simple-query path, so parameters are rendered as
+// escaped SQL literals. This keeps the drivers small and works on every server
+// version. It is not a general SQL parser: placeholders inside quoted strings,
+// quoted identifiers, comments, and PostgreSQL dollar-quoted bodies are left
+// untouched.
+
+import { DbValue } from pickle_database
+import { append, appendStr } from pickle_database.bytes
+import { encode } from std.encoding.hex
+
+const FLAVOR_MYSQL: int = 1
+const FLAVOR_POSTGRES: int = 2
+const FLAVOR_SQLITE: int = 3
+
+fn escapeQuoted(text: string, backslash: bool) -> string {
+    if (backslash) {
+        return text.replace("\\", "\\\\").replace("'", "''")
+    }
+    text.replace("'", "''")
+}
+
+fn sqlLiteral(v: DbValue, flavor: int) -> string {
+    match (v) {
+        case DbValue.Null -> "NULL"
+        case DbValue.Int(n) -> str(n)
+        case DbValue.Float(n) -> {
+            if (n != n) {
+                "NULL"
+            } else {
+                str(n)
+            }
+        }
+        case DbValue.Text(s) -> {
+            let backslash = flavor == FLAVOR_MYSQL
+            "'" + escapeQuoted(s, backslash) + "'"
+        }
+        case DbValue.Bool(b) -> {
+            if (flavor == FLAVOR_POSTGRES) {
+                if (b) { "TRUE" } else { "FALSE" }
+            } else {
+                if (b) { "1" } else { "0" }
+            }
+        }
+        case DbValue.Bytes(b) -> {
+            let hex = encode(b)
+            if (flavor == FLAVOR_POSTGRES) {
+                "decode('" + hex + "', 'hex')"
+            } else {
+                "X'" + hex + "'"
+            }
+        }
+        case DbValue.Json(s) -> {
+            let backslash = flavor == FLAVOR_MYSQL
+            "'" + escapeQuoted(s, backslash) + "'"
+        }
+    }
+}
+
+fn isIdentChar(c: int) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
+}
+
+/// Bind `?` placeholders in source order.
+fn bindQuestion(sql: string, params: List<DbValue>, flavor: int) -> string {
+    if (len(params) == 0) {
+        return sql
+    }
+    let src = bytes(sql)
+    let out: List<byte> = []
+    var i = 0
+    var p = 0
+    var state = 0 // 0 normal, 1 single, 2 double, 3 backtick, 4 line comment, 5 block comment
+    while (i < len(src)) {
+        let c = src[i] as int
+        if (state == 0) {
+            if (c == 0x27) {
+                state = 1
+                out.push(src[i])
+                i = i + 1
+            } else if (c == 0x22) {
+                state = 2
+                out.push(src[i])
+                i = i + 1
+            } else if (c == 0x60) {
+                state = 3
+                out.push(src[i])
+                i = i + 1
+            } else if (c == 0x23 && flavor == FLAVOR_MYSQL) {
+                state = 4
+                out.push(src[i])
+                i = i + 1
+            } else if (c == 0x2D && i + 1 < len(src) && (src[i + 1] as int) == 0x2D) {
+                state = 4
+                out.push(src[i])
+                out.push(src[i + 1])
+                i = i + 2
+            } else if (c == 0x2F && i + 1 < len(src) && (src[i + 1] as int) == 0x2A) {
+                state = 5
+                out.push(src[i])
+                out.push(src[i + 1])
+                i = i + 2
+            } else if (c == 0x3F) {
+                if (p >= len(params)) {
+                    throw "not enough parameters for SQL placeholders"
+                }
+                appendStr(out, sqlLiteral(params[p], flavor))
+                p = p + 1
+                i = i + 1
+            } else {
+                out.push(src[i])
+                i = i + 1
+            }
+        } else if (state == 1) {
+            out.push(src[i])
+            if (flavor == FLAVOR_MYSQL && c == 0x5C && i + 1 < len(src)) {
+                out.push(src[i + 1])
+                i = i + 2
+            } else if (c == 0x27) {
+                if (i + 1 < len(src) && (src[i + 1] as int) == 0x27) {
+                    out.push(src[i + 1])
+                    i = i + 2
+                } else {
+                    state = 0
+                    i = i + 1
+                }
+            } else {
+                i = i + 1
+            }
+        } else if (state == 2) {
+            out.push(src[i])
+            if (c == 0x22) {
+                if (i + 1 < len(src) && (src[i + 1] as int) == 0x22) {
+                    out.push(src[i + 1])
+                    i = i + 2
+                } else {
+                    state = 0
+                    i = i + 1
+                }
+            } else {
+                i = i + 1
+            }
+        } else if (state == 3) {
+            out.push(src[i])
+            if (c == 0x60) {
+                if (i + 1 < len(src) && (src[i + 1] as int) == 0x60) {
+                    out.push(src[i + 1])
+                    i = i + 2
+                } else {
+                    state = 0
+                    i = i + 1
+                }
+            } else {
+                i = i + 1
+            }
+        } else if (state == 4) {
+            out.push(src[i])
+            if (c == 0x0A) {
+                state = 0
+            }
+            i = i + 1
+        } else if (state == 5) {
+            out.push(src[i])
+            if (c == 0x2A && i + 1 < len(src) && (src[i + 1] as int) == 0x2F) {
+                out.push(src[i + 1])
+                i = i + 2
+                state = 0
+            } else {
+                i = i + 1
+            }
+        }
+    }
+    if (p < len(params)) {
+        throw "too many parameters for SQL placeholders"
+    }
+    str(out)
+}
+
+/// Bind PostgreSQL `$1`, `$2`, ... placeholders.
+fn bindDollar(sql: string, params: List<DbValue>) -> string {
+    if (len(params) == 0) {
+        return sql
+    }
+    let src = bytes(sql)
+    let out: List<byte> = []
+    var i = 0
+    var state = 0 // 0 normal, 1 single, 2 double, 3 line comment, 4 block comment, 5 dollar quote
+    var dollarTag = ""
+    while (i < len(src)) {
+        let c = src[i] as int
+        if (state == 0) {
+            if (c == 0x27) {
+                state = 1
+                out.push(src[i])
+                i = i + 1
+            } else if (c == 0x22) {
+                state = 2
+                out.push(src[i])
+                i = i + 1
+            } else if (c == 0x2D && i + 1 < len(src) && (src[i + 1] as int) == 0x2D) {
+                state = 3
+                out.push(src[i])
+                out.push(src[i + 1])
+                i = i + 2
+            } else if (c == 0x2F && i + 1 < len(src) && (src[i + 1] as int) == 0x2A) {
+                state = 4
+                out.push(src[i])
+                out.push(src[i + 1])
+                i = i + 2
+            } else if (c == 0x24) {
+                // $1 is a parameter; $tag$ opens a dollar-quoted string.
+                var j = i + 1
+                var digits = 0
+                while (j < len(src) && (src[j] as int) >= 0x30 && (src[j] as int) <= 0x39) {
+                    j = j + 1
+                    digits = digits + 1
+                }
+                if (digits > 0) {
+                    let indexText = str(src.slice(i + 1, j))
+                    var index = 0
+                    var d = 0
+                    while (d < len(indexText)) {
+                        let dc = indexText[d] as int
+                        if (dc < 0x30 || dc > 0x39) {
+                            throw "invalid parameter index: $" + indexText
+                        }
+                        index = index * 10 + (dc - 0x30)
+                        d = d + 1
+                    }
+                    index = index - 1
+                    if (index < 0 || index >= len(params)) {
+                        throw "parameter index out of range: $" + indexText
+                    }
+                    appendStr(out, sqlLiteral(params[index], FLAVOR_POSTGRES))
+                    i = j
+                } else {
+                    var k = i + 1
+                    var validTag = true
+                    while (k < len(src) && (src[k] as int) != 0x24) {
+                        let cc = src[k] as int
+                        if (!isIdentChar(cc)) {
+                            validTag = false
+                        }
+                        k = k + 1
+                    }
+                    if (validTag && k < len(src)) {
+                        dollarTag = str(src.slice(i, k + 1))
+                        state = 5
+                        append(out, src.slice(i, k + 1))
+                        i = k + 1
+                    } else {
+                        out.push(src[i])
+                        i = i + 1
+                    }
+                }
+            } else {
+                out.push(src[i])
+                i = i + 1
+            }
+        } else if (state == 1) {
+            out.push(src[i])
+            if (c == 0x27) {
+                if (i + 1 < len(src) && (src[i + 1] as int) == 0x27) {
+                    out.push(src[i + 1])
+                    i = i + 2
+                } else {
+                    state = 0
+                    i = i + 1
+                }
+            } else {
+                i = i + 1
+            }
+        } else if (state == 2) {
+            out.push(src[i])
+            if (c == 0x22) {
+                if (i + 1 < len(src) && (src[i + 1] as int) == 0x22) {
+                    out.push(src[i + 1])
+                    i = i + 2
+                } else {
+                    state = 0
+                    i = i + 1
+                }
+            } else {
+                i = i + 1
+            }
+        } else if (state == 3) {
+            out.push(src[i])
+            if (c == 0x0A) {
+                state = 0
+            }
+            i = i + 1
+        } else if (state == 4) {
+            out.push(src[i])
+            if (c == 0x2A && i + 1 < len(src) && (src[i + 1] as int) == 0x2F) {
+                out.push(src[i + 1])
+                i = i + 2
+                state = 0
+            } else {
+                i = i + 1
+            }
+        } else if (state == 5) {
+            // Look for the closing tag at the current position.
+            let tagBytes = bytes(dollarTag)
+            var matches = false
+            if (i + len(tagBytes) <= len(src)) {
+                matches = true
+                var z = 0
+                while (z < len(tagBytes)) {
+                    if (src[i + z] != tagBytes[z]) {
+                        matches = false
+                        break
+                    }
+                    z = z + 1
+                }
+            }
+            if (matches) {
+                append(out, tagBytes)
+                i = i + len(tagBytes)
+                state = 0
+            } else {
+                out.push(src[i])
+                i = i + 1
+            }
+        }
+    }
+    str(out)
+}

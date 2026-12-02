@@ -1,0 +1,35 @@
+// PostgreSQL: create a table, insert with parameters, read rows, and use a
+// transaction. Set PGPASSWORD or use a URL with your own credentials.
+//
+//   pklc run examples/postgres.pkl
+
+import { open, DbValue } from pickle_database
+
+fn main() {
+    let conn = open("postgres://postgres:password@127.0.0.1:5432/pickle_test?sslmode=disable")
+
+    println("server: " + conn.serverVersion())
+
+    conn.execute("DROP TABLE IF EXISTS example_users")
+    conn.execute("CREATE TABLE example_users (id serial primary key, name text, score int)")
+
+    let first = conn.executeParams(
+        "INSERT INTO example_users (name, score) VALUES ($1, $2) RETURNING id",
+        [DbValue.Text("Ada"), DbValue.Int(10)]
+    )
+    println("inserted id: " + str(first.rows[0].intOr("id", 0)))
+
+    let rows = conn.query("SELECT id, name, score FROM example_users ORDER BY id")
+    for (row in rows.rows) {
+        println(str(row.intOr("id", 0)) + " " + row.textOr("name", "") + " " + str(row.intOr("score", 0)))
+    }
+
+    conn.begin()
+    conn.executeParams("UPDATE example_users SET score = $1 WHERE name = $2", [DbValue.Int(11), DbValue.Text("Ada")])
+    conn.rollback()
+
+    let unchanged = conn.query("SELECT score FROM example_users WHERE name = 'Ada'")
+    println("score after rollback: " + str(unchanged.rows[0].intOr("score", -1)))
+
+    conn.close()
+}

@@ -1,0 +1,793 @@
+module pickle_database.bson
+
+// BSON encoder/decoder and the extended-JSON bridge used by the MongoDB
+// driver.
+//
+// Values live in the `Bson` enum so documents can be inspected without a
+// generic class (the compiler does not lower generic classes). Encoding writes
+// int32/int64/double in little-endian order. Doubles are converted to and from
+// IEEE-754 bits with arithmetic, because the stdlib has no bit-cast builtin.
+
+import { Json, parse, stringify } from std.json
+import { encode, decode } from std.encoding.base64
+import { encode as hexEncode, decode as hexDecode } from std.encoding.hex
+import { append, appendByte, appendStr, cstring, u32le, u64le, readU8, readI32le, readI64le, readCString } from pickle_database.bytes
+
+enum Bson {
+    Null
+    Bool(b: bool)
+    Int(n: int)
+    Long(n: int)
+    Double(n: float)
+    Str(s: string)
+    Doc(items: List<BsonField>)
+    Arr(items: List<Bson>)
+    Bin(subtype: int, data: List<byte>)
+    ObjectId(hex: string)
+    Date(ms: int)
+    Timestamp(t: int, i: int)
+    Regex(pattern: string, flags: string)
+    Decimal(hex: string)
+    MinKey
+    MaxKey
+    Undefined
+}
+
+class BsonField {
+    var key: string
+    var value: Bson
+
+    constructor(key: string, value: Bson) {
+        this.key = key
+        this.value = value
+    }
+}
+
+fn typeCode(v: Bson) -> int {
+    match (v) {
+        case Bson.Null -> 0x0A
+        case Bson.Bool(_) -> 0x08
+        case Bson.Int(_) -> 0x10
+        case Bson.Long(_) -> 0x12
+        case Bson.Double(_) -> 0x01
+        case Bson.Str(_) -> 0x02
+        case Bson.Doc(_) -> 0x03
+        case Bson.Arr(_) -> 0x04
+        case Bson.Bin(_, _) -> 0x05
+        case Bson.ObjectId(_) -> 0x07
+        case Bson.Date(_) -> 0x09
+        case Bson.Timestamp(_, _) -> 0x11
+        case Bson.Regex(_, _) -> 0x0B
+        case Bson.Decimal(_) -> 0x13
+        case Bson.MinKey -> 0xFF
+        case Bson.MaxKey -> 0x7F
+        case Bson.Undefined -> 0x06
+    }
+}
+
+fn appendInt32(out: List<byte>, value: int) {
+    append(out, u32le(value))
+}
+
+fn appendInt64(out: List<byte>, value: int) {
+    append(out, u64le(value))
+}
+
+fn appendStringValue(out: List<byte>, text: string) {
+    let raw = bytes(text)
+    appendInt32(out, len(raw) + 1)
+    append(out, raw)
+    out.push(0 as byte)
+}
+
+fn bytesOf(values: List<int>) -> List<byte> {
+    let out: List<byte> = []
+    for (v in values) {
+        out.push((v & 0xFF) as byte)
+    }
+    out
+}
+
+fn floatBitsBytes(n: float) -> List<byte> {
+    let out: List<byte> = []
+    if (n != n) {
+        return bytesOf([0x7F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    }
+    if (n > 0.0 && n / 2.0 == n) {
+        return bytesOf([0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    }
+    if (n < 0.0 && n / 2.0 == n) {
+        return bytesOf([0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    }
+    var sign = 0
+    var x = n
+    if (x < 0.0) {
+        sign = 0x80
+        x = -x
+    }
+    if (x == 0.0) {
+        return bytesOf([sign, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    }
+    var e = 0
+    while (x >= 2.0) {
+        x = x / 2.0
+        e = e + 1
+    }
+    while (x < 1.0) {
+        x = x * 2.0
+        e = e - 1
+    }
+    var exponent = 0
+    var mantissa = 0
+    if (e < -1022) {
+        var scale = e + 1074
+        var m = x
+        var k = 0
+        while (k < scale) {
+            m = m * 2.0
+            k = k + 1
+        }
+        mantissa = m as int
+    } else {
+        mantissa = ((x * 4503599627370496.0) as int) - 4503599627370496
+        exponent = e + 1023
+    }
+    out.push((sign | ((exponent >> 4) & 0x7F)) as byte)
+    out.push((((exponent & 0x0F) << 4) | ((mantissa >> 48) & 0x0F)) as byte)
+    out.push(((mantissa >> 40) & 0xFF) as byte)
+    out.push(((mantissa >> 32) & 0xFF) as byte)
+    out.push(((mantissa >> 24) & 0xFF) as byte)
+    out.push(((mantissa >> 16) & 0xFF) as byte)
+    out.push(((mantissa >> 8) & 0xFF) as byte)
+    out.push((mantissa & 0xFF) as byte)
+    out
+}
+
+fn pow2(exp: int) -> float {
+    var result = 1.0
+    var base = 2.0
+    var n = exp
+    if (n < 0) {
+        base = 0.5
+        n = -n
+    }
+    var i = 0
+    while (i < n) {
+        result = result * base
+        i = i + 1
+    }
+    result
+}
+
+fn bitsFloat(data: List<byte>, off: int) -> float {
+    let b0 = data[off] as int
+    let b1 = data[off + 1] as int
+    let sign = (b0 >> 7) & 1
+    let exponent = ((b0 & 0x7F) << 4) | ((b1 >> 4) & 0x0F)
+    var mantissa = ((b1 & 0x0F) << 48)
+    mantissa = mantissa | ((data[off + 2] as int) << 40)
+    mantissa = mantissa | ((data[off + 3] as int) << 32)
+    mantissa = mantissa | ((data[off + 4] as int) << 24)
+    mantissa = mantissa | ((data[off + 5] as int) << 16)
+    mantissa = mantissa | ((data[off + 6] as int) << 8)
+    mantissa = mantissa | (data[off + 7] as int)
+    var value = 0.0
+    if (exponent == 0x7FF) {
+        if (mantissa == 0) {
+            value = pow2(1024)
+        } else {
+            value = pow2(1024) - pow2(1024)
+        }
+    } else if (exponent == 0) {
+        if (mantissa == 0) {
+            value = 0.0
+        } else {
+            value = (mantissa as float) * pow2(-537) * pow2(-537)
+        }
+    } else {
+        value = (1.0 + (mantissa as float) / 4503599627370496.0) * pow2(exponent - 1023)
+    }
+    if (sign == 1) {
+        value = -value
+    }
+    value
+}
+
+fn encodeDoc(fields: List<BsonField>) -> List<byte> {
+    let out: List<byte> = []
+    appendInt32(out, 0)
+    for (field in fields) {
+        out.push(typeCode(field.value) as byte)
+        append(out, cstring(field.key))
+        append(out, encodeValue(field.value))
+    }
+    out.push(0 as byte)
+    let size = len(out)
+    out[0] = (size & 0xFF) as byte
+    out[1] = ((size >> 8) & 0xFF) as byte
+    out[2] = ((size >> 16) & 0xFF) as byte
+    out[3] = ((size >> 24) & 0xFF) as byte
+    out
+}
+
+fn encodeValue(v: Bson) -> List<byte> {
+    match (v) {
+        case Bson.Null -> {
+            let out: List<byte> = []
+            out
+        }
+        case Bson.Undefined -> {
+            let out: List<byte> = []
+            out
+        }
+        case Bson.MinKey -> {
+            let out: List<byte> = []
+            out
+        }
+        case Bson.MaxKey -> {
+            let out: List<byte> = []
+            out
+        }
+        case Bson.Bool(b) -> {
+            let out: List<byte> = []
+            if (b) {
+                out.push(1 as byte)
+            } else {
+                out.push(0 as byte)
+            }
+            out
+        }
+        case Bson.Int(n) -> u32le(n)
+        case Bson.Long(n) -> u64le(n)
+        case Bson.Double(n) -> {
+            // BSON stores doubles little-endian; floatBitsBytes returns the
+            // IEEE 754 bytes big-endian.
+            let raw = floatBitsBytes(n)
+            let out: List<byte> = []
+            var i = 7
+            while (i >= 0) {
+                out.push(raw[i])
+                i = i - 1
+            }
+            out
+        }
+        case Bson.Str(s) -> {
+            let out: List<byte> = []
+            appendStringValue(out, s)
+            out
+        }
+        case Bson.Doc(items) -> encodeDoc(items)
+        case Bson.Arr(items) -> {
+            let fields: List<BsonField> = []
+            var i = 0
+            for (item in items) {
+                fields.push(BsonField(str(i), item))
+                i = i + 1
+            }
+            encodeDoc(fields)
+        }
+        case Bson.Bin(subtype, data) -> {
+            let out: List<byte> = []
+            appendInt32(out, len(data))
+            out.push((subtype & 0xFF) as byte)
+            append(out, data)
+            out
+        }
+        case Bson.ObjectId(hex) -> {
+            let decoded = hexDecode(hex)
+            if (let some(data) = decoded) {
+                data
+            } else {
+                let empty: List<byte> = []
+                empty
+            }
+        }
+        case Bson.Date(ms) -> u64le(ms)
+        case Bson.Timestamp(t, i) -> {
+            let out: List<byte> = []
+            append(out, u32le(i))
+            append(out, u32le(t))
+            out
+        }
+        case Bson.Regex(pattern, flags) -> {
+            let out: List<byte> = []
+            append(out, cstring(pattern))
+            append(out, cstring(flags))
+            out
+        }
+        case Bson.Decimal(hex) -> {
+            let decoded = hexDecode(hex)
+            if (let some(data) = decoded) {
+                data.slice(0, 16)
+            } else {
+                let empty: List<byte> = []
+                var k = 0
+                while (k < 16) {
+                    empty.push(0 as byte)
+                    k = k + 1
+                }
+                empty
+            }
+        }
+    }
+}
+
+fn readStringAt(data: List<byte>, off: int) -> (string, int) {
+    let size = readI32le(data, off)
+    let text = str(data.slice(off + 4, off + 4 + size - 1))
+    (text, off + 4 + size)
+}
+
+fn decodeDocAt(data: List<byte>, off: int) -> (Bson, int) {
+    let size = readI32le(data, off)
+    let end = off + size
+    var pos = off + 4
+    let fields: List<BsonField> = []
+    while (pos < end - 1) {
+        let kind = readU8(data, pos)
+        pos = pos + 1
+        let keyPair = readCString(data, pos)
+        let key = keyPair[0]
+        pos = keyPair[1]
+        let decoded = decodeValue(kind, data, pos)
+        fields.push(BsonField(key, decoded[0]))
+        pos = decoded[1]
+    }
+    (Bson.Doc(fields), end)
+}
+
+fn decodeArrayAt(data: List<byte>, off: int) -> (Bson, int) {
+    let decoded = decodeDocAt(data, off)
+    let end = decoded[1]
+    match (decoded[0]) {
+        case Bson.Doc(fields) -> {
+            let items: List<Bson> = []
+            for (field in fields) {
+                items.push(field.value)
+            }
+            (Bson.Arr(items), end)
+        }
+        case _ -> {
+            let items: List<Bson> = []
+            (Bson.Arr(items), end)
+        }
+    }
+}
+
+fn reverse8(data: List<byte>, off: int) -> List<byte> {
+    let out: List<byte> = []
+    var i = 7
+    while (i >= 0) {
+        out.push(data[off + i])
+        i = i - 1
+    }
+    out
+}
+
+fn decodeValue(kind: int, data: List<byte>, off: int) -> (Bson, int) {
+    if (kind == 0x01) {
+        return (Bson.Double(bitsFloat(reverse8(data, off), 0)), off + 8)
+    }
+    if (kind == 0x02) {
+        let pair = readStringAt(data, off)
+        return (Bson.Str(pair[0]), pair[1])
+    }
+    if (kind == 0x03) {
+        return decodeDocAt(data, off)
+    }
+    if (kind == 0x04) {
+        return decodeArrayAt(data, off)
+    }
+    if (kind == 0x05) {
+        let size = readI32le(data, off)
+        let subtype = readU8(data, off + 4)
+        var start = off + 5
+        var count = size
+        if (subtype == 0x02) {
+            count = readI32le(data, start)
+            start = start + 4
+        }
+        return (Bson.Bin(subtype, data.slice(start, start + count)), off + 5 + size)
+    }
+    if (kind == 0x06) {
+        return (Bson.Undefined, off)
+    }
+    if (kind == 0x07) {
+        return (Bson.ObjectId(hexEncode(data.slice(off, off + 12))), off + 12)
+    }
+    if (kind == 0x08) {
+        return (Bson.Bool(readU8(data, off) != 0), off + 1)
+    }
+    if (kind == 0x09) {
+        return (Bson.Date(readI64le(data, off)), off + 8)
+    }
+    if (kind == 0x0A) {
+        return (Bson.Null, off)
+    }
+    if (kind == 0x0B) {
+        let pattern = readCString(data, off)
+        let options = readCString(data, pattern[1])
+        return (Bson.Regex(pattern[0], options[0]), options[1])
+    }
+    if (kind == 0x0C) {
+        let pair = readStringAt(data, off)
+        return (Bson.Str(pair[0]), pair[1] + 12)
+    }
+    if (kind == 0x0D || kind == 0x0E) {
+        let pair = readStringAt(data, off)
+        return (Bson.Str(pair[0]), pair[1])
+    }
+    if (kind == 0x0F) {
+        let total = readI32le(data, off)
+        return (Bson.Str("<code with scope>"), off + total)
+    }
+    if (kind == 0x10) {
+        return (Bson.Int(readI32le(data, off)), off + 4)
+    }
+    if (kind == 0x11) {
+        let increment = readI32le(data, off)
+        let seconds = readI32le(data, off + 4)
+        return (Bson.Timestamp(seconds, increment), off + 8)
+    }
+    if (kind == 0x12) {
+        return (Bson.Long(readI64le(data, off)), off + 8)
+    }
+    if (kind == 0x13) {
+        return (Bson.Decimal(hexEncode(data.slice(off, off + 16))), off + 16)
+    }
+    if (kind == 0x7F) {
+        return (Bson.MaxKey, off)
+    }
+    if (kind == 0xFF) {
+        return (Bson.MinKey, off)
+    }
+    throw "BSON: unsupported element type " + str(kind)
+}
+
+/// Decode exactly one document from the front of `data`.
+fn decodeDoc(data: List<byte>) -> Bson {
+    let pair = decodeDocAt(data, 0)
+    pair[0]
+}
+
+fn parseInteger(text: string) -> int? {
+    let s = text.trim()
+    if (len(s) == 0) {
+        return none
+    }
+    var i = 0
+    var sign = 1
+    if (s[0] == '-') {
+        sign = -1
+        i = 1
+    } else if (s[0] == '+') {
+        i = 1
+    }
+    if (i >= len(s)) {
+        return none
+    }
+    var value = 0
+    while (i < len(s)) {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            return none
+        }
+        value = value * 10 + (c - 0x30)
+        i = i + 1
+    }
+    value * sign
+}
+
+fn parseFloatText(text: string) -> float? {
+    let s = text.trim()
+    if (len(s) == 0) {
+        return none
+    }
+    var i = 0
+    var sign = 1.0
+    if (s[0] == '-') {
+        sign = -1.0
+        i = 1
+    } else if (s[0] == '+') {
+        i = 1
+    }
+    var whole = 0.0
+    var frac = 0.0
+    var scale = 1.0
+    var digits = 0
+    while (i < len(s) && (s[i] as int) != 0x2E && (s[i] as int) != 0x65 && (s[i] as int) != 0x45) {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            return none
+        }
+        whole = whole * 10.0 + ((c - 0x30) as float)
+        digits = digits + 1
+        i = i + 1
+    }
+    if (i < len(s) && (s[i] as int) == 0x2E) {
+        i = i + 1
+        while (i < len(s) && (s[i] as int) != 0x65 && (s[i] as int) != 0x45) {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                return none
+            }
+            scale = scale * 10.0
+            frac = frac * 10.0 + ((c - 0x30) as float)
+            digits = digits + 1
+            i = i + 1
+        }
+    }
+    var exponent = 0
+    if (i < len(s) && ((s[i] as int) == 0x65 || (s[i] as int) == 0x45)) {
+        i = i + 1
+        var esign = 1
+        if (i < len(s) && s[i] == '-') {
+            esign = -1
+            i = i + 1
+        } else if (i < len(s) && s[i] == '+') {
+            i = i + 1
+        }
+        while (i < len(s)) {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                return none
+            }
+            exponent = exponent * 10 + (c - 0x30)
+            i = i + 1
+        }
+        exponent = exponent * esign
+    }
+    if (digits == 0) {
+        return none
+    }
+    var value = (whole + frac / scale) * sign
+    var k = 0
+    while (k < exponent) {
+        value = value * 10.0
+        k = k + 1
+    }
+    while (k > exponent) {
+        value = value / 10.0
+        k = k - 1
+    }
+    value
+}
+
+fn fieldText(fields: Map<string, Json>, key: string) -> string? {
+    match (fields.get(key)) {
+        case some(Json.JStr(s)) -> s
+        case _ -> none
+    }
+}
+
+fn fieldInt(fields: Map<string, Json>, key: string) -> int? {
+    match (fields.get(key)) {
+        case some(Json.JNum(n)) -> n as int
+        case some(Json.JStr(s)) -> parseInteger(s)
+        case _ -> none
+    }
+}
+
+fn fromJson(v: Json) -> Bson {
+    match (v) {
+        case Json.JNull -> Bson.Null
+        case Json.JBool(b) -> Bson.Bool(b)
+        case Json.JNum(n) -> {
+            if ((n as int) as float == n && n > -9000000000000000000.0 && n < 9000000000000000000.0) {
+                Bson.Long(n as int)
+            } else {
+                Bson.Double(n)
+            }
+        }
+        case Json.JStr(s) -> Bson.Str(s)
+        case Json.JArr(items) -> {
+            let out: List<Bson> = []
+            for (item in items) {
+                out.push(fromJson(item))
+            }
+            Bson.Arr(out)
+        }
+        case Json.JObj(fields) -> fromJsonObject(fields)
+    }
+}
+
+fn fromJsonObject(fields: Map<string, Json>) -> Bson {
+    if (len(fields) == 1) {
+        if (let some(oid) = fieldText(fields, "$oid")) {
+            return Bson.ObjectId(oid)
+        }
+        if (fields.has("$date")) {
+            match (fields.get("$date")) {
+                case some(Json.JNum(n)) -> {
+                    return Bson.Date(n as int)
+                }
+                case some(Json.JObj(inner)) -> {
+                    if (let some(ms) = fieldInt(inner, "$numberLong")) {
+                        return Bson.Date(ms)
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        if (let some(raw) = fieldText(fields, "$numberLong")) {
+            return Bson.Long(parseInteger(raw).unwrapOr(0))
+        }
+        if (let some(raw) = fieldText(fields, "$numberInt")) {
+            return Bson.Int(parseInteger(raw).unwrapOr(0))
+        }
+        if (let some(raw) = fieldText(fields, "$numberDouble")) {
+            return Bson.Double(parseFloatText(raw).unwrapOr(0.0))
+        }
+        if (let some(raw) = fieldText(fields, "$numberDecimal")) {
+            return Bson.Decimal(raw)
+        }
+        if (fields.has("$binary")) {
+            match (fields.get("$binary")) {
+                case some(Json.JObj(inner)) -> {
+                    let encoded = fieldText(inner, "base64").unwrapOr("")
+                    let subtypeText = fieldText(inner, "subType").unwrapOr("00")
+                    let subtype = parseHexByte(subtypeText)
+                    let raw = decode(encoded)
+                    if (let some(data) = raw) {
+                        return Bson.Bin(subtype, data)
+                    }
+                }
+                case _ -> {}
+            }
+        }
+        if (fields.has("$timestamp")) {
+            match (fields.get("$timestamp")) {
+                case some(Json.JObj(inner)) -> {
+                    let t = fieldInt(inner, "t").unwrapOr(0)
+                    let i = fieldInt(inner, "i").unwrapOr(0)
+                    return Bson.Timestamp(t, i)
+                }
+                case _ -> {}
+            }
+        }
+        if (fields.has("$regularExpression")) {
+            match (fields.get("$regularExpression")) {
+                case some(Json.JObj(inner)) -> {
+                    let pattern = fieldText(inner, "pattern").unwrapOr("")
+                    let options = fieldText(inner, "options").unwrapOr("")
+                    return Bson.Regex(pattern, options)
+                }
+                case _ -> {}
+            }
+        }
+        if (fields.has("$minKey")) {
+            return Bson.MinKey
+        }
+        if (fields.has("$maxKey")) {
+            return Bson.MaxKey
+        }
+    }
+    let out: List<BsonField> = []
+    for ((key, value) in fields) {
+        out.push(BsonField(key, fromJson(value)))
+    }
+    Bson.Doc(out)
+}
+
+fn parseHexByte(text: string) -> int {
+    if (len(text) < 2) {
+        return 0
+    }
+    let hi = hexDigit(text[0] as int)
+    let lo = hexDigit(text[1] as int)
+    if (hi < 0 || lo < 0) {
+        return 0
+    }
+    (hi << 4) | lo
+}
+
+fn hexDigit(c: int) -> int {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10
+    }
+    -1
+}
+
+fn hexByte(c: int) -> string {
+    let digits = "0123456789abcdef"
+    digits.substring((c >> 4) & 0x0F, ((c >> 4) & 0x0F) + 1) + digits.substring(c & 0x0F, (c & 0x0F) + 1)
+}
+
+fn jsonEscape(text: string) -> string {
+    let out: List<byte> = []
+    for (b in bytes(text)) {
+        let c = b as int
+        if (c == 0x22) {
+            appendStr(out, "\\\"")
+        } else if (c == 0x5C) {
+            appendStr(out, "\\\\")
+        } else if (c == 0x0A) {
+            appendStr(out, "\\n")
+        } else if (c == 0x0D) {
+            appendStr(out, "\\r")
+        } else if (c == 0x09) {
+            appendStr(out, "\\t")
+        } else if (c == 0x08) {
+            appendStr(out, "\\b")
+        } else if (c == 0x0C) {
+            appendStr(out, "\\f")
+        } else if (c < 0x20) {
+            appendStr(out, "\\u00")
+            appendStr(out, hexByte(c))
+        } else {
+            out.push(b)
+        }
+    }
+    str(out)
+}
+
+fn toJson(v: Bson) -> string {
+    match (v) {
+        case Bson.Null -> "null"
+        case Bson.Undefined -> "null"
+        case Bson.Bool(b) -> if (b) { "true" } else { "false" }
+        case Bson.Int(n) -> str(n)
+        case Bson.Long(n) -> str(n)
+        case Bson.Double(n) -> {
+            if (n != n || (n > 0.0 && n / 2.0 == n) || (n < 0.0 && n / 2.0 == n)) {
+                "null"
+            } else {
+                str(n)
+            }
+        }
+        case Bson.Str(s) -> "\"" + jsonEscape(s) + "\""
+        case Bson.Doc(fields) -> {
+            let parts: List<string> = []
+            for (field in fields) {
+                parts.push("\"" + jsonEscape(field.key) + "\":" + toJson(field.value))
+            }
+            "{{" + parts.join(",") + "}}"
+        }
+        case Bson.Arr(items) -> {
+            let parts: List<string> = []
+            for (item in items) {
+                parts.push(toJson(item))
+            }
+            "[" + parts.join(",") + "]"
+        }
+        case Bson.Bin(subtype, data) -> {
+            "{{\"$binary\":{{\"base64\":\"" + encode(data) + "\",\"subType\":\"" + hexByte(subtype) + "\"}}}}"
+        }
+        case Bson.ObjectId(hex) -> "{{\"$oid\":\"" + hex + "\"}}"
+        case Bson.Date(ms) -> "{{\"$date\":{{\"$numberLong\":\"" + str(ms) + "\"}}}}"
+        case Bson.Timestamp(t, i) -> "{{\"$timestamp\":{{\"t\":" + str(t) + ",\"i\":" + str(i) + "}}}}"
+        case Bson.Regex(pattern, flags) -> "{{\"$regularExpression\":{{\"pattern\":\"" + jsonEscape(pattern) + "\",\"options\":\"" + jsonEscape(flags) + "\"}}}}"
+        case Bson.Decimal(hex) -> "{{\"$numberDecimal\":\"" + hex + "\"}}"
+        case Bson.MinKey -> "{{\"$minKey\":1}}"
+        case Bson.MaxKey -> "{{\"$maxKey\":1}}"
+    }
+}
+
+/// Convert a command or filter written as JSON text into a BSON document.
+/// Throws when the text is not valid JSON or does not describe an object.
+fn docFromJsonText(text: string) -> List<BsonField> {
+    let parsed = parse(text)
+    if (let none = parsed) {
+        throw "invalid JSON: expected a document"
+    }
+    var out: List<BsonField> = []
+    if (let some(doc) = parsed) {
+        match (doc) {
+            case Json.JObj(fields) -> {
+                for ((key, value) in fields) {
+                    out.push(BsonField(key, fromJson(value)))
+                }
+            }
+            case _ -> {
+                throw "invalid JSON: expected an object at the top level"
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,264 @@
+module pickle_database.url
+
+// Connection URL parsing. This is deliberately small: it understands the
+// schemes used by the drivers, userinfo, bracketed IPv6 literals, query
+// options, and percent escapes. It does not implement the whole URL RFC.
+
+class UrlInfo {
+    var ok: bool = false
+    var error: string = ""
+    var raw: string = ""
+    var scheme: string = ""
+    var user: string = ""
+    var password: string = ""
+    var host: string = "127.0.0.1"
+    var port: int = 0
+    var database: string = ""
+    var path: string = ""
+    var options: Map<string, string> = Map<string, string>()
+}
+
+fn hexValue(c: int) -> int {
+    if (c >= 0x30 && c <= 0x39) {
+        return c - 0x30
+    }
+    if (c >= 0x41 && c <= 0x46) {
+        return c - 0x41 + 10
+    }
+    if (c >= 0x61 && c <= 0x66) {
+        return c - 0x61 + 10
+    }
+    -1
+}
+
+fn percentDecode(text: string, plusSpace: bool) -> string {
+    let src = bytes(text)
+    let out = bytes("")
+    var i = 0
+    while (i < len(src)) {
+        let c = src[i] as int
+        if (c == 0x25 && i + 2 < len(src)) {
+            let hi = hexValue(src[i + 1] as int)
+            let lo = hexValue(src[i + 2] as int)
+            if (hi >= 0 && lo >= 0) {
+                out.push(((hi << 4) | lo) as byte)
+                i = i + 3
+            } else {
+                out.push(0x25 as byte)
+                i = i + 1
+            }
+        } else if (c == 0x2B && plusSpace) {
+            out.push(0x20 as byte)
+            i = i + 1
+        } else {
+            out.push(src[i])
+            i = i + 1
+        }
+    }
+    str(out)
+}
+
+fn splitUserInfo(authority: string) -> (string, string, string) {
+    var userinfo = ""
+    var hostport = authority
+    let at = authority.lastIndexOf("@")
+    if (let some(pos) = at) {
+        userinfo = authority.substring(0, pos)
+        hostport = authority.substring(pos + 1, len(authority))
+    }
+    var user = ""
+    var password = ""
+    if (userinfo != "") {
+        let colon = userinfo.indexOf(":")
+        if (let some(pos) = colon) {
+            user = percentDecode(userinfo.substring(0, pos), false)
+            password = percentDecode(userinfo.substring(pos + 1, len(userinfo)), false)
+        } else {
+            user = percentDecode(userinfo, false)
+        }
+    }
+    (user, password, hostport)
+}
+
+fn parseHostPort(hostport: string, info: UrlInfo) {
+    if (hostport == "") {
+        return
+    }
+    var host = hostport
+    var portText = ""
+    if (hostport[0] == '[') {
+        let close = hostport.indexOf("]")
+        if (let some(pos) = close) {
+            host = hostport.substring(1, pos)
+            let rest = hostport.substring(pos + 1, len(hostport))
+            if (rest.startsWith(":")) {
+                portText = rest.substring(1, len(rest))
+            } else if (rest != "") {
+                info.ok = false
+                info.error = "invalid IPv6 host: " + hostport
+                return
+            }
+        } else {
+            info.ok = false
+            info.error = "unterminated IPv6 literal: " + hostport
+            return
+        }
+    } else {
+        let colon = hostport.lastIndexOf(":")
+        if (let some(pos) = colon) {
+            // A single colon is host:port. More than one unbracketed colon is
+            // an IPv6 literal without brackets and is rejected as ambiguous.
+            let first = hostport.indexOf(":")
+            if (first.unwrapOr(-1) != pos) {
+                info.ok = false
+                info.error = "IPv6 hosts must be bracketed: " + hostport
+                return
+            }
+            host = hostport.substring(0, pos)
+            portText = hostport.substring(pos + 1, len(hostport))
+        }
+    }
+    info.host = host
+    if (portText != "") {
+        let p = info.port
+        var value = 0
+        var i = 0
+        while (i < len(portText)) {
+            let c = portText[i] as int
+            if (c < 0x30 || c > 0x39) {
+                info.ok = false
+                info.error = "invalid port: " + portText
+                return
+            }
+            value = value * 10 + (c - 0x30)
+            i = i + 1
+        }
+        if (value <= 0 || value > 65535) {
+            info.ok = false
+            info.error = "port out of range: " + portText
+            return
+        }
+        info.port = value
+    }
+}
+
+fn parseQuery(text: string, info: UrlInfo) {
+    if (text == "") {
+        return
+    }
+    for (part in text.split("&")) {
+        if (part == "") {
+            continue
+        }
+        let eq = part.indexOf("=")
+        var key = part
+        var value = ""
+        if (let some(pos) = eq) {
+            key = part.substring(0, pos)
+            value = part.substring(pos + 1, len(part))
+        }
+        key = percentDecode(key, true).toLower()
+        value = percentDecode(value, true)
+        info.options[key] = value
+    }
+}
+
+fn parseUrl(url: string) -> UrlInfo {
+    let info = UrlInfo()
+    info.raw = url
+    info.ok = true
+    let text = url.trim()
+    if (text == "") {
+        info.ok = false
+        info.error = "empty database URL"
+        return info
+    }
+    let schemeEnd = text.indexOf("://")
+    var rest = ""
+    var hasAuthority = false
+    if (let some(pos) = schemeEnd) {
+        info.scheme = text.substring(0, pos)
+        rest = text.substring(pos + 3, len(text))
+        hasAuthority = true
+    } else {
+        let colon = text.indexOf(":")
+        if (let some(pos) = colon) {
+            info.scheme = text.substring(0, pos)
+            rest = text.substring(pos + 1, len(text))
+        } else {
+            // A bare path is treated as SQLite for convenience.
+            info.scheme = "sqlite"
+            rest = text
+        }
+    }
+    info.scheme = info.scheme.toLower()
+    if (info.scheme == "") {
+        info.ok = false
+        info.error = "missing URL scheme"
+        return info
+    }
+    var query = ""
+    let q = rest.indexOf("?")
+    if (let some(pos) = q) {
+        query = rest.substring(pos + 1, len(rest))
+        rest = rest.substring(0, pos)
+    }
+    var authority = ""
+    var path = rest
+    if (hasAuthority) {
+        let slash = rest.indexOf("/")
+        if (let some(pos) = slash) {
+            authority = rest.substring(0, pos)
+            path = rest.substring(pos, len(rest))
+        } else {
+            authority = rest
+            path = ""
+        }
+    }
+    if (authority != "") {
+        let parts = splitUserInfo(authority)
+        info.user = parts[0]
+        info.password = parts[1]
+        parseHostPort(parts[2], info)
+        if (!info.ok) {
+            return info
+        }
+    }
+    let isSqlite = info.scheme == "sqlite" || info.scheme == "sqlite3"
+    if (isSqlite) {
+        var filePath = path
+        if (filePath == "" && authority != "") {
+            filePath = authority
+        }
+        filePath = percentDecode(filePath, false)
+        if (filePath.startsWith("/") && len(filePath) >= 3) {
+            let c1 = filePath[1] as int
+            if (filePath[2] == ':' && ((c1 >= 0x41 && c1 <= 0x5A) || (c1 >= 0x61 && c1 <= 0x7A))) {
+                filePath = filePath.substring(1, len(filePath))
+            }
+        }
+        info.path = filePath
+        if (filePath == "" || filePath == "/") {
+            info.ok = false
+            info.error = "SQLite URL has no database path"
+            return info
+        }
+        if (filePath == ":memory:") {
+            info.ok = false
+            info.error = "SQLite in-memory databases are not supported; use a file path"
+            return info
+        }
+    } else {
+        var db = path
+        if (db.startsWith("/")) {
+            db = db.substring(1, len(db))
+        }
+        info.database = percentDecode(db, false)
+        info.path = info.database
+        if (info.host == "") {
+            info.host = "127.0.0.1"
+        }
+    }
+    parseQuery(query, info)
+    info
+}

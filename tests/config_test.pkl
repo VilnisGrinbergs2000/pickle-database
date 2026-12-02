@@ -1,0 +1,79 @@
+module tests.config_test
+
+import { parseConfig, kindName, open } from pickle_database
+
+test fn postgres_defaults() {
+    let cfg = parseConfig("postgres://user:pass@localhost:5433/shop?sslmode=disable")
+    expect(kindName(cfg.kind)).toBe("postgres")
+    expect(cfg.port).toBe(5433)
+    expect(cfg.database).toBe("shop")
+    expect(cfg.tls).toBe(false)
+}
+
+test fn postgres_tls_modes() {
+    let required = parseConfig("postgres://u:p@h/db?sslmode=require")
+    expect(required.tls).toBe(true)
+    expect(required.tls_verify).toBe(false)
+    let verified = parseConfig("postgres://u:p@h/db?sslmode=verify-full")
+    expect(verified.tls).toBe(true)
+    expect(verified.tls_verify).toBe(true)
+}
+
+test fn mysql_and_mariadb_default_ports() {
+    expect(parseConfig("mysql://u:p@h/db").port).toBe(3306)
+    expect(parseConfig("mariadb://u:p@h/db").port).toBe(3306)
+    expect(kindName(parseConfig("mariadb://u:p@h/db").kind)).toBe("mariadb")
+}
+
+test fn mongo_auth_source() {
+    let cfg = parseConfig("mongodb://u:p@h/shop?authSource=shop")
+    expect(kindName(cfg.kind)).toBe("mongodb")
+    expect(cfg.port).toBe(27017)
+    expect(cfg.auth_source).toBe("shop")
+}
+
+test fn sqlite_path() {
+    let cfg = parseConfig("sqlite:///C:/data/app.db")
+    expect(kindName(cfg.kind)).toBe("sqlite")
+    expect(cfg.path).toBe("C:/data/app.db")
+}
+
+test fn percent_encoded_password() {
+    let cfg = parseConfig("postgres://u:p%40ss@h/db")
+    expect(cfg.password).toBe("p@ss")
+}
+
+test fn invalid_scheme_throws() {
+    var caught = false
+    try {
+        parseConfig("redis://localhost/0")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn config_rejects_nul() {
+    var caught = false
+    try {
+        parseConfig("sqlite:///tmp/a\u0000b.db")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn sqlite_rejects_option_like_path() {
+    var caught = false
+    try {
+        open("sqlite:///-evil.db")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn timeout_seconds_to_milliseconds() {
+    let cfg = parseConfig("postgres://u:p@h/db?connect_timeout=3")
+    expect(cfg.timeout_ms).toBe(3000)
+}

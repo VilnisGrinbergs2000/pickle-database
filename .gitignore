@@ -1,0 +1,12 @@
+# Build products and local tooling
+.pickle/
+.tools/
+
+# Local integration-test configuration (may contain credentials)
+tests/live.env
+*.db
+*.sqlite
+*.sqlite3
+
+# Compiler binary checked out for local development
+pklc.exe

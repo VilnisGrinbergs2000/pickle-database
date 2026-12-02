@@ -1,0 +1,103 @@
+module tests.probe_test
+
+import { Bson, BsonField, encodeDoc, decodeDoc, toJson, docFromJsonText, floatBitsBytes, bitsFloat } from pickle_database.bson
+import { pbkdf2 } from pickle_database.scram
+import { encode } from std.encoding.hex
+import { parseUrl } from pickle_database.url
+import { u32le, readU32le, u64be, readI64be, lenEncInt, readLenEncInt } from pickle_database.bytes
+
+test fn pbkdf2_matches_rfc_vector() {
+    let out = pbkdf2(bytes("password"), bytes("salt"), 1)
+    expect(encode(out)).toBe("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+}
+
+test fn pbkdf2_two_iterations() {
+    let out = pbkdf2(bytes("password"), bytes("salt"), 2)
+    expect(encode(out)).toBe("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+}
+
+test fn double_bits_roundtrip() {
+    let values = [0.0, 1.0, -1.0, 1.5, 3.141592653589793, 1000.25, -0.125, 1.0e300]
+    for (v in values) {
+        let bits = floatBitsBytes(v)
+        let back = bitsFloat(bits, 0)
+        expect(back).toBe(v)
+    }
+}
+
+test fn bson_document_roundtrip() {
+    let fields = docFromJsonText("{{\"name\":\"ada\",\"age\":36,\"score\":1.5,\"ok\":true,\"tags\":[\"a\",\"b\"],\"nested\":{{\"x\":1}}}}")
+    let doc = Bson.Doc(fields)
+    let encoded = encodeDoc(fields)
+    let decoded = decodeDoc(encoded)
+    let text = toJson(decoded)
+    expect(text.contains("\"name\":\"ada\"")).toBe(true)
+    expect(text.contains("\"age\":36")).toBe(true)
+    expect(text.contains("\"score\":1.5")).toBe(true)
+    expect(text.contains("\"ok\":true")).toBe(true)
+    expect(text.contains("\"tags\":[\"a\",\"b\"]")).toBe(true)
+    expect(text.contains("\"nested\":{{\"x\":1}}")).toBe(true)
+}
+
+test fn bson_double_is_little_endian() {
+    // BSON stores doubles little-endian. 1.0 is 3f f0 00 00 00 00 00 00 in
+    // big-endian order, so the wire bytes are reversed after the key.
+    let doc = encodeDoc([BsonField("x", Bson.Double(1.0))])
+    expect(len(doc)).toBe(16)
+    expect(doc[4] as int).toBe(0x01)
+    expect(doc[5] as int).toBe(0x78)
+    expect(doc[6] as int).toBe(0x00)
+    expect(doc[13] as int).toBe(0xF0)
+    expect(doc[14] as int).toBe(0x3F)
+    let decoded = decodeDoc(doc)
+    match (decoded) {
+        case Bson.Doc(fields) -> {
+            let value = fields[0].value
+            match (value) {
+                case Bson.Double(n) -> expect(n).toBe(1.0)
+                case _ -> expect(false).toBe(true)
+            }
+        }
+        case _ -> expect(false).toBe(true)
+    }
+}
+
+test fn bson_object_id_and_date() {
+    let fields = docFromJsonText("{{\"id\":{{\"$oid\":\"507f1f77bcf86cd799439011\"}},\"when\":{{\"$date\":{{\"$numberLong\":\"1700000000000\"}}}}}}")
+    let text = toJson(decodeDoc(encodeDoc(fields)))
+    expect(text.contains("507f1f77bcf86cd799439011")).toBe(true)
+    expect(text.contains("1700000000000")).toBe(true)
+}
+
+test fn url_parses_mysql() {
+    let info = parseUrl("mysql://alice:s%40crt@db.example.com:3307/app?ssl-mode=REQUIRED&timeout_ms=500")
+    expect(info.ok).toBe(true)
+    expect(info.scheme).toBe("mysql")
+    expect(info.user).toBe("alice")
+    expect(info.password).toBe("s@crt")
+    expect(info.host).toBe("db.example.com")
+    expect(info.port).toBe(3307)
+    expect(info.database).toBe("app")
+}
+
+test fn url_parses_sqlite_windows_path() {
+    let info = parseUrl("sqlite:///C:/data/app.db")
+    expect(info.ok).toBe(true)
+    expect(info.scheme).toBe("sqlite")
+    expect(info.path).toBe("C:/data/app.db")
+}
+
+test fn url_parses_postgres_without_port() {
+    let info = parseUrl("postgres://u:p@localhost/shop")
+    expect(info.ok).toBe(true)
+    expect(info.host).toBe("localhost")
+    expect(info.port).toBe(0)
+    expect(info.database).toBe("shop")
+}
+
+test fn primitive_encoders_roundtrip() {
+    expect(readU32le(u32le(0xDEADBEEF), 0)).toBe(0xDEADBEEF)
+    expect(readI64be(u64be(-123456789), 0)).toBe(-123456789)
+    let pair = readLenEncInt(lenEncInt(70000), 0)
+    expect(pair[0]).toBe(70000)
+}

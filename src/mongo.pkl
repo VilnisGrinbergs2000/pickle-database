@@ -1,0 +1,797 @@
+module pickle_database.mongo
+
+// MongoDB driver over OP_MSG (wire version 6+), with SCRAM-SHA-256
+// authentication.
+//
+// The SQL-shaped Connection interface maps a statement string to a MongoDB
+// command document written as JSON. For example:
+//
+//     conn.query("{{\"find\":\"users\",\"filter\":{{\"age\":{{\"$gt\":30}}}}}}")
+//
+// The `$db` field is filled in from the URL, so the same text works for every
+// database. Cursor replies are followed with getMore until the cursor closes
+// or the requested limit is reached.
+//
+// Nested documents and arrays are returned as DbValue.Json (extended JSON);
+// ObjectId, dates, timestamps, regexes, and decimals also use Json.
+
+import * from std.net
+import { TlsStream } from std.tls
+import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection } from pickle_database
+import { Bson, BsonField, encodeDoc, decodeDocAt, toJson, docFromJsonText } from pickle_database.bson
+import { append, u32le, readU8, readI32le, readU32le } from pickle_database.bytes
+import { readExact, writeAll, closeQuietly } from pickle_database.wire
+import { ScramClient } from pickle_database.scram
+
+const OP_MSG: int = 2013
+
+fn fieldOf(fields: List<BsonField>, key: string) -> Bson? {
+    for (f in fields) {
+        if (f.key == key) {
+            return f.value
+        }
+    }
+    none
+}
+
+fn docItems(v: Bson) -> List<BsonField>? {
+    match (v) {
+        case Bson.Doc(items) -> items
+        case _ -> none
+    }
+}
+
+fn stringOf(v: Bson?) -> string? {
+    if (let some(value) = v) {
+        match (value) {
+            case Bson.Str(s) -> {
+                return s
+            }
+            case _ -> {
+                return none
+            }
+        }
+    }
+    none
+}
+
+fn longOf(v: Bson?) -> int? {
+    if (let some(value) = v) {
+        match (value) {
+            case Bson.Int(n) -> {
+                return n
+            }
+            case Bson.Long(n) -> {
+                return n
+            }
+            case Bson.Double(n) -> {
+                return n as int
+            }
+            case _ -> {
+                return none
+            }
+        }
+    }
+    none
+}
+
+fn boolOf(v: Bson?) -> bool? {
+    if (let some(value) = v) {
+        match (value) {
+            case Bson.Bool(b) -> {
+                return b
+            }
+            case Bson.Int(n) -> {
+                return n != 0
+            }
+            case Bson.Long(n) -> {
+                return n != 0
+            }
+            case _ -> {
+                return none
+            }
+        }
+    }
+    none
+}
+
+fn isOk(v: Bson) -> bool {
+    if (let some(items) = docItems(v)) {
+        if (let some(n) = longOf(fieldOf(items, "ok"))) {
+            return n != 0
+        }
+    }
+    false
+}
+
+fn errorMessage(v: Bson) -> string {
+    if (let some(items) = docItems(v)) {
+        if (let some(msg) = stringOf(fieldOf(items, "errmsg"))) {
+            return msg
+        }
+        if (let some(code) = longOf(fieldOf(items, "code"))) {
+            return "command failed with code " + str(code)
+        }
+    }
+    "command failed"
+}
+
+fn bsonToDbValue(v: Bson) -> DbValue {
+    match (v) {
+        case Bson.Null -> DbValue.Null
+        case Bson.Undefined -> DbValue.Null
+        case Bson.Bool(b) -> DbValue.Bool(b)
+        case Bson.Int(n) -> DbValue.Int(n)
+        case Bson.Long(n) -> DbValue.Int(n)
+        case Bson.Double(n) -> DbValue.Float(n)
+        case Bson.Str(s) -> DbValue.Text(s)
+        case Bson.Bin(_, data) -> DbValue.Bytes(data)
+        case other -> DbValue.Json(toJson(other))
+    }
+}
+
+fn rowFromDoc(v: Bson) -> Row? {
+    if (let some(items) = docItems(v)) {
+        let names: List<string> = []
+        let values: List<DbValue> = []
+        for (f in items) {
+            names.push(f.key)
+            values.push(bsonToDbValue(f.value))
+        }
+        return Row(names, values)
+    }
+    none
+}
+
+/// Command names that may be used as the first field of an OP_MSG document.
+/// JSON objects arrive as hash maps, which lose key order, so a command
+/// written as text can put `filter` or `$db` before `find`. MongoDB requires
+/// the command name first, so `promoteCommand` moves a known command to the
+/// front.
+fn isCommandName(key: string) -> bool {
+    key == "hello" || key == "isMaster" || key == "ismaster" || key == "buildInfo" ||
+    key == "saslStart" || key == "saslContinue" || key == "ping" ||
+    key == "find" || key == "getMore" || key == "killCursors" ||
+    key == "insert" || key == "update" || key == "delete" || key == "findAndModify" ||
+    key == "aggregate" || key == "count" || key == "distinct" || key == "mapReduce" ||
+    key == "create" || key == "drop" || key == "renameCollection" ||
+    key == "createIndexes" || key == "dropIndexes" || key == "listIndexes" ||
+    key == "listCollections" || key == "listDatabases" || key == "dropDatabase" ||
+    key == "dbStats" || key == "collStats" || key == "serverStatus" ||
+    key == "explain" || key == "validate" || key == "getParameter" || key == "setParameter" ||
+    key == "startTransaction" || key == "commitTransaction" || key == "abortTransaction" ||
+    key == "endSessions" || key == "createUser" || key == "updateUser" || key == "dropUser"
+}
+
+/// Return `fields` with a known command name moved to the front. The order of
+/// the remaining fields is preserved. A document with no known command name is
+/// returned unchanged; the server will then report the error.
+fn promoteCommand(fields: List<BsonField>) -> List<BsonField> {
+    var index = -1
+    var i = 0
+    for (f in fields) {
+        if (isCommandName(f.key)) {
+            index = i
+            break
+        }
+        i = i + 1
+    }
+    if (index <= 0) {
+        return fields
+    }
+    let out: List<BsonField> = []
+    out.push(fields[index])
+    var j = 0
+    for (f in fields) {
+        if (j != index) {
+            out.push(f)
+        }
+        j = j + 1
+    }
+    out
+}
+
+/// Split a cursor namespace (`db.collection`) into its two parts.
+fn splitNamespace(ns: string) -> (string, string) {
+    let dot = ns.indexOf(".").unwrapOr(-1)
+    if (dot <= 0) {
+        return ("", ns)
+    }
+    (ns.substring(0, dot), ns.substring(dot + 1, len(ns)))
+}
+
+/// Read a field of the `cursor` sub-document, e.g. `id`, `ns`, `firstBatch`.
+fn cursorField(response: Bson, key: string) -> Bson? {
+    if (let some(fields) = docItems(response)) {
+        if (let some(value) = fieldOf(fields, "cursor")) {
+            if (let some(cursorItems) = docItems(value)) {
+                return fieldOf(cursorItems, key)
+            }
+        }
+    }
+    none
+}
+
+fn cursorId(response: Bson) -> int {
+    if (let some(id) = longOf(cursorField(response, "id"))) {
+        return id
+    }
+    0
+}
+
+class CommandOutcome {
+    var ok: bool
+    var error: string
+    var value: Bson
+
+    constructor(ok: bool, error: string, value: Bson) {
+        this.ok = ok
+        this.error = error
+        this.value = value
+    }
+}
+
+class MongoConnection implements Connection {
+    var cfg: DbConfig
+    var stream: Conn
+    var is_open: bool = true
+    var request_id: int = 1
+    var version: string = ""
+    var max_wire_version: int = 0
+    var last_error: string = ""
+    var database: string = ""
+
+    constructor(cfg: DbConfig, stream: Conn) {
+        this.cfg = cfg
+        this.stream = stream
+    }
+
+    static fn open(cfg: DbConfig) -> MongoConnection {
+        let tcp = TcpStream.connect(cfg.host, cfg.port, cfg.timeout_ms)
+        var raw: TcpStream
+        if (let some(s) = tcp) {
+            raw = s
+        } else {
+            throw "MongoDB: cannot connect to " + cfg.host + ":" + str(cfg.port)
+        }
+        if (cfg.timeout_ms > 0) {
+            raw.setRecvTimeoutMs(cfg.timeout_ms)
+        }
+        var conn: Conn = raw
+        if (cfg.tls) {
+            let wrapped = TlsStream.wrap(raw, cfg.host, cfg.tls_verify)
+            if (let some(t) = wrapped) {
+                conn = t
+            } else {
+                throw "MongoDB: TLS handshake failed"
+            }
+        }
+        let self = MongoConnection(cfg, conn)
+        self.database = cfg.database
+        if (self.database == "") {
+            self.database = cfg.auth_source
+        }
+        self.handshake()
+        self
+    }
+
+    fn handshake() {
+        let fields: List<BsonField> = []
+        fields.push(BsonField("isMaster", Bson.Int(1)))
+        fields.push(BsonField("helloOk", Bson.Bool(true)))
+        fields.push(BsonField("client", Bson.Doc([
+            BsonField("driver", Bson.Doc([
+                BsonField("name", Bson.Str("pickle-database")),
+                BsonField("version", Bson.Str("0.1.0"))
+            ])),
+            BsonField("os", Bson.Doc([
+                BsonField("type", Bson.Str("PickleScript"))
+            ]))
+        ])))
+        if (this.cfg.user != "") {
+            fields.push(BsonField("saslSupportedMechs", Bson.Str(this.cfg.auth_source + "." + this.cfg.user)))
+        }
+        let response = this.commandFields(fields)
+        if (!isOk(response)) {
+            throw "MongoDB: " + errorMessage(response)
+        }
+        if (let some(items) = docItems(response)) {
+            if (let some(wire) = longOf(fieldOf(items, "maxWireVersion"))) {
+                this.max_wire_version = wire
+            }
+        }
+        if (this.max_wire_version > 0 && this.max_wire_version < 6) {
+            throw "MongoDB: server is too old for OP_MSG (maxWireVersion " + str(this.max_wire_version) + ")"
+        }
+        if (this.cfg.user != "") {
+            this.authenticate()
+        }
+        this.loadVersion()
+    }
+
+    fn loadVersion() {
+        let fields: List<BsonField> = []
+        fields.push(BsonField("buildInfo", Bson.Int(1)))
+        let response = this.commandFields(fields)
+        if (let some(items) = docItems(response)) {
+            if (let some(v) = stringOf(fieldOf(items, "version"))) {
+                this.version = v
+            }
+        }
+    }
+
+    fn authenticate() {
+        let client = ScramClient(this.cfg.password, this.cfg.user)
+        let startFields: List<BsonField> = []
+        startFields.push(BsonField("saslStart", Bson.Int(1)))
+        startFields.push(BsonField("mechanism", Bson.Str("SCRAM-SHA-256")))
+        startFields.push(BsonField("payload", Bson.Bin(0x00, bytes(client.firstMessage()))))
+        startFields.push(BsonField("autoAuthorize", Bson.Int(1)))
+        startFields.push(BsonField("options", Bson.Doc([
+            BsonField("skipEmptyExchange", Bson.Bool(true))
+        ])))
+        var response = this.commandFields(startFields)
+        if (!isOk(response)) {
+            throw "MongoDB: " + errorMessage(response)
+        }
+        var conversationId = 1
+        if (let some(items) = docItems(response)) {
+            if (let some(id) = longOf(fieldOf(items, "conversationId"))) {
+                conversationId = id
+            }
+        }
+        // server-first is in the first response payload
+        var payload = this.payloadOf(response)
+        var reply = client.finalMessage(str(payload))
+        var done = false
+        var verified = false
+        var guard = 0
+        while (!done && guard < 5) {
+            guard = guard + 1
+            let fields: List<BsonField> = []
+            fields.push(BsonField("saslContinue", Bson.Int(1)))
+            fields.push(BsonField("conversationId", Bson.Int(conversationId)))
+            fields.push(BsonField("payload", Bson.Bin(0x00, bytes(reply))))
+            let next = this.commandFields(fields)
+            if (!isOk(next)) {
+                throw "MongoDB: " + errorMessage(next)
+            }
+            if (let some(items) = docItems(next)) {
+                if (let some(flag) = boolOf(fieldOf(items, "done"))) {
+                    done = flag
+                }
+                if (let some(id) = longOf(fieldOf(items, "conversationId"))) {
+                    conversationId = id
+                }
+                let nextPayload = str(this.payloadOf(next))
+                if (nextPayload.startsWith("v=") || nextPayload.startsWith("e=")) {
+                    if (!client.verify(nextPayload)) {
+                        throw "MongoDB: SCRAM server signature mismatch"
+                    }
+                    verified = true
+                }
+                if (!done) {
+                    // The server-final may arrive before the final empty
+                    // exchange; MongoDB needs one more continue to finish.
+                    reply = ""
+                }
+            }
+        }
+        if (!verified) {
+            throw "MongoDB: SCRAM exchange ended without a server signature"
+        }
+    }
+
+    fn payloadOf(response: Bson) -> List<byte> {
+        if (let some(items) = docItems(response)) {
+            if (let some(value) = fieldOf(items, "payload")) {
+                match (value) {
+                    case Bson.Bin(_, data) -> {
+                        return data
+                    }
+                    case Bson.Str(s) -> {
+                        return bytes(s)
+                    }
+                    case _ -> {}
+                }
+            }
+        }
+        let empty: List<byte> = []
+        empty
+    }
+
+    fn fullCommand(fields: List<BsonField>) -> List<BsonField> {
+        let ordered = promoteCommand(fields)
+        let out: List<BsonField> = []
+        var db = this.database
+        if (db == "") {
+            db = "admin"
+        }
+        var hasDb = false
+        var cmd = ""
+        for (f in ordered) {
+            if (f.key == "$db") {
+                hasDb = true
+                db = match (f.value) {
+                    case Bson.Str(s) -> s
+                    case _ -> db
+                }
+            }
+            if (cmd == "") {
+                cmd = f.key
+            }
+            out.push(f)
+        }
+        if (!hasDb) {
+            // MongoDB requires the database for every command. The first
+            // command in the handshake uses admin.
+            let target = if (cmd == "isMaster" || cmd == "ismaster" || cmd == "hello" || cmd == "buildInfo" || cmd == "saslStart" || cmd == "saslContinue") { this.cfg.auth_source } else { db }
+            out.push(BsonField("$db", Bson.Str(target)))
+        }
+        out
+    }
+
+    fn commandFields(fields: List<BsonField>) -> Bson {
+        return this.roundTrip(this.fullCommand(fields))
+    }
+
+    fn roundTrip(fields: List<BsonField>) -> Bson {
+        if (!this.is_open) {
+            throw "MongoDB: connection is closed"
+        }
+        let doc = encodeDoc(fields)
+        let message: List<byte> = []
+        append(message, u32le(16 + 4 + 1 + len(doc)))
+        append(message, u32le(this.request_id))
+        this.request_id = (this.request_id + 1) & 0x7FFFFFFF
+        append(message, u32le(0))
+        append(message, u32le(OP_MSG))
+        append(message, u32le(0)) // flagBits
+        message.push(0x00 as byte)
+        append(message, doc)
+        writeAll(this.stream, message)
+        let header = readExact(this.stream, 16)
+        let length = readI32le(header, 0)
+        let responseTo = readI32le(header, 8)
+        let opCode = readI32le(header, 12)
+        if (length < 16 || length > 64 * 1024 * 1024) {
+            throw "MongoDB: invalid reply length " + str(length)
+        }
+        let body = readExact(this.stream, length - 16)
+        if (opCode != OP_MSG) {
+            throw "MongoDB: unexpected reply opcode " + str(opCode)
+        }
+        let flags = readU32le(body, 0)
+        var pos = 4
+        // Skip checksum when present.
+        var end = len(body)
+        if ((flags & 1) != 0 && end >= 4) {
+            end = end - 4
+        }
+        while (pos < end) {
+            let kind = readU8(body, pos)
+            pos = pos + 1
+            if (kind == 0) {
+                let decoded = decodeDocAt(body, pos)
+                return decoded[0]
+            }
+            if (kind == 1) {
+                let sectionSize = readI32le(body, pos)
+                pos = pos + sectionSize
+            } else {
+                throw "MongoDB: unknown OP_MSG section " + str(kind)
+            }
+        }
+        throw "MongoDB: reply had no document section"
+    }
+
+    fn command(text: string) -> QueryResult {
+        let fields = docFromJsonText(text)
+        let response = this.runCommand(fields)
+        if (!response.ok) {
+            return QueryResult.fail(response.error)
+        }
+        this.collectCursor(response.value, 0)
+    }
+
+
+    fn runCommand(fields: List<BsonField>) -> CommandOutcome {
+        let response = this.commandFields(fields)
+        if (!isOk(response)) {
+            return CommandOutcome(false, "MongoDB: " + errorMessage(response), response)
+        }
+        CommandOutcome(true, "", response)
+    }
+
+    fn cursorResult(response: Bson) -> QueryResult {
+        var items: List<Bson> = []
+        var cursor: List<BsonField> = []
+        var haveCursor = false
+        if (let some(fields) = docItems(response)) {
+            if (let some(value) = fieldOf(fields, "cursor")) {
+                if (let some(cursorFields) = docItems(value)) {
+                    cursor = cursorFields
+                    haveCursor = true
+                }
+            }
+        }
+        if (haveCursor) {
+            if (let some(value) = fieldOf(cursor, "firstBatch")) {
+                match (value) {
+                    case Bson.Arr(batch) -> items = batch
+                    case _ -> {}
+                }
+            }
+            if (len(items) == 0) {
+                if (let some(value) = fieldOf(cursor, "nextBatch")) {
+                    match (value) {
+                        case Bson.Arr(batch) -> items = batch
+                        case _ -> {}
+                    }
+                }
+            }
+        }
+        let rows: List<Row> = []
+        var columns: List<Column> = []
+        var haveColumns = false
+        for (item in items) {
+            if (let some(row) = rowFromDoc(item)) {
+                if (!haveColumns) {
+                    var idx = 0
+                    for (n in row.names) {
+                        columns.push(Column(n, "any", idx))
+                        idx = idx + 1
+                    }
+                    haveColumns = true
+                }
+                rows.push(row)
+            }
+        }
+        var affected = 0
+        if (let some(fields) = docItems(response)) {
+            if (let some(n) = longOf(fieldOf(fields, "nModified"))) {
+                affected = n
+            } else if (let some(n) = longOf(fieldOf(fields, "n"))) {
+                affected = n
+            }
+        }
+        let result = QueryResult(true, columns, rows, affected, 0, "", "", 0)
+        result
+    }
+
+    /// Collect the first batch and follow the cursor with `getMore` until it
+    /// closes or `limit` documents have been collected (0 means no limit).
+    fn collectCursor(response: Bson, limit: int) -> QueryResult {
+        let first = this.cursorResult(response)
+        let rows: List<Row> = []
+        for (row in first.rows) {
+            rows.push(row)
+        }
+        var id = cursorId(response)
+        var namespace = ""
+        if (let some(ns) = stringOf(cursorField(response, "ns"))) {
+            namespace = ns
+        }
+        let parts = splitNamespace(namespace)
+        var collection = parts[1]
+        if (collection == "") {
+            collection = this.database
+        }
+        var guard = 0
+        while (id != 0 && (limit <= 0 || len(rows) < limit) && guard < 10000) {
+            guard = guard + 1
+            let fields: List<BsonField> = []
+            fields.push(BsonField("getMore", Bson.Long(id)))
+            fields.push(BsonField("collection", Bson.Str(collection)))
+            if (parts[0] != "") {
+                fields.push(BsonField("$db", Bson.Str(parts[0])))
+            }
+            let outcome = this.runCommand(fields)
+            if (!outcome.ok) {
+                return QueryResult.fail(outcome.error)
+            }
+            let batch = this.cursorResult(outcome.value)
+            if (len(batch.rows) == 0) {
+                // A live cursor that returns nothing would loop forever.
+                id = cursorId(outcome.value)
+                break
+            }
+            for (row in batch.rows) {
+                if (limit > 0 && len(rows) >= limit) {
+                    break
+                }
+                rows.push(row)
+            }
+            id = cursorId(outcome.value)
+        }
+        QueryResult(true, first.columns, rows, first.affected, 0, "", "", 0)
+    }
+
+    /// Run a find command and follow the cursor until `limit` documents have
+    /// been collected (0 means no limit, so every match is returned).
+    fn find(collection: string, filterJson: string, limit: int) -> QueryResult {
+        let fields: List<BsonField> = []
+        fields.push(BsonField("find", Bson.Str(collection)))
+        if (filterJson.trim() != "") {
+            let parsed = docFromJsonText(filterJson)
+            var hasOptions = false
+            for (f in parsed) {
+                if (f.key == "filter" || f.key == "sort" || f.key == "projection" || f.key == "hint") {
+                    hasOptions = true
+                }
+            }
+            if (hasOptions) {
+                for (f in parsed) {
+                    fields.push(f)
+                }
+            } else {
+                // A bare filter document, the common case.
+                fields.push(BsonField("filter", Bson.Doc(parsed)))
+            }
+        }
+        if (limit > 0) {
+            fields.push(BsonField("limit", Bson.Int(limit)))
+            fields.push(BsonField("batchSize", Bson.Int(limit)))
+        }
+        let outcome = this.runCommand(fields)
+        if (!outcome.ok) {
+            return QueryResult.fail(outcome.error)
+        }
+        this.collectCursor(outcome.value, limit)
+    }
+
+    fn findOne(collection: string, filterJson: string) -> QueryResult {
+        this.find(collection, filterJson, 1)
+    }
+
+    fn insertOne(collection: string, documentJson: string) -> QueryResult {
+        let doc = docFromJsonText(documentJson)
+        let fields: List<BsonField> = []
+        fields.push(BsonField("insert", Bson.Str(collection)))
+        fields.push(BsonField("documents", Bson.Arr([Bson.Doc(doc)])))
+        let outcome = this.runCommand(fields)
+        if (!outcome.ok) {
+            return QueryResult.fail(outcome.error)
+        }
+        this.changedFrom(outcome.value)
+    }
+
+    fn insertMany(collection: string, documentsJson: string) -> QueryResult {
+        let parsed = docFromJsonText("{{\"items\":" + documentsJson + "}}")
+        var items: List<Bson> = []
+        if (let some(value) = fieldOf(parsed, "items")) {
+            match (value) {
+                case Bson.Arr(batch) -> items = batch
+                case _ -> {}
+            }
+        }
+        let fields: List<BsonField> = []
+        fields.push(BsonField("insert", Bson.Str(collection)))
+        fields.push(BsonField("documents", Bson.Arr(items)))
+        let outcome = this.runCommand(fields)
+        if (!outcome.ok) {
+            return QueryResult.fail(outcome.error)
+        }
+        this.changedFrom(outcome.value)
+    }
+
+    fn updateOne(collection: string, filterJson: string, updateJson: string) -> QueryResult {
+        let fields: List<BsonField> = []
+        fields.push(BsonField("update", Bson.Str(collection)))
+        let statements: List<Bson> = []
+        let statement: List<BsonField> = []
+        statement.push(BsonField("q", Bson.Doc(docFromJsonText(filterJson))))
+        statement.push(BsonField("u", Bson.Doc(docFromJsonText(updateJson))))
+        statement.push(BsonField("multi", Bson.Bool(false)))
+        statements.push(Bson.Doc(statement))
+        fields.push(BsonField("updates", Bson.Arr(statements)))
+        let outcome = this.runCommand(fields)
+        if (!outcome.ok) {
+            return QueryResult.fail(outcome.error)
+        }
+        this.changedFrom(outcome.value)
+    }
+
+    fn deleteOne(collection: string, filterJson: string) -> QueryResult {
+        let fields: List<BsonField> = []
+        fields.push(BsonField("delete", Bson.Str(collection)))
+        let statements: List<Bson> = []
+        let statement: List<BsonField> = []
+        statement.push(BsonField("q", Bson.Doc(docFromJsonText(filterJson))))
+        statement.push(BsonField("limit", Bson.Int(1)))
+        statements.push(Bson.Doc(statement))
+        fields.push(BsonField("deletes", Bson.Arr(statements)))
+        let outcome = this.runCommand(fields)
+        if (!outcome.ok) {
+            return QueryResult.fail(outcome.error)
+        }
+        this.changedFrom(outcome.value)
+    }
+
+    fn aggregate(collection: string, pipelineJson: string) -> QueryResult {
+        let parsed = docFromJsonText("{{\"items\":" + pipelineJson + "}}")
+        var items: List<Bson> = []
+        if (let some(value) = fieldOf(parsed, "items")) {
+            match (value) {
+                case Bson.Arr(batch) -> items = batch
+                case _ -> {}
+            }
+        }
+        let fields: List<BsonField> = []
+        fields.push(BsonField("aggregate", Bson.Str(collection)))
+        fields.push(BsonField("pipeline", Bson.Arr(items)))
+        fields.push(BsonField("cursor", Bson.Doc([])))
+        let outcome = this.runCommand(fields)
+        if (!outcome.ok) {
+            return QueryResult.fail(outcome.error)
+        }
+        this.collectCursor(outcome.value, 0)
+    }
+
+    fn changedFrom(response: Bson) -> QueryResult {
+        var affected = 0
+        if (let some(fields) = docItems(response)) {
+            if (let some(n) = longOf(fieldOf(fields, "n"))) {
+                affected = n
+            }
+            if (let some(n) = longOf(fieldOf(fields, "nModified"))) {
+                affected = n
+            }
+        }
+        QueryResult.changed(affected, 0)
+    }
+
+    fn query(sql: string) -> QueryResult {
+        this.command(sql)
+    }
+
+    fn queryParams(sql: string, params: List<DbValue>) -> QueryResult {
+        QueryResult.fail("MongoDB: positional parameters are not supported; embed values in the JSON command")
+    }
+
+    fn execute(sql: string) -> QueryResult {
+        this.command(sql)
+    }
+
+    fn executeParams(sql: string, params: List<DbValue>) -> QueryResult {
+        QueryResult.fail("MongoDB: positional parameters are not supported; embed values in the JSON command")
+    }
+
+    fn begin() -> QueryResult {
+        QueryResult.fail("MongoDB: multi-document transactions are not supported by this driver")
+    }
+
+    fn commit() -> QueryResult {
+        QueryResult.fail("MongoDB: multi-document transactions are not supported by this driver")
+    }
+
+    fn rollback() -> QueryResult {
+        QueryResult.fail("MongoDB: multi-document transactions are not supported by this driver")
+    }
+
+    fn ping() -> bool {
+        let fields: List<BsonField> = []
+        fields.push(BsonField("ping", Bson.Int(1)))
+        let response = this.commandFields(fields)
+        isOk(response)
+    }
+
+    fn close() {
+        if (this.is_open) {
+            this.is_open = false
+            this.stream.close()
+        }
+    }
+
+    fn isOpen() -> bool {
+        this.is_open
+    }
+
+    fn serverVersion() -> string {
+        this.version
+    }
+
+    fn kind() -> DbKind {
+        DbKind.Mongo
+    }
+}

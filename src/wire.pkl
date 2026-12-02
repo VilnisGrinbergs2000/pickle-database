@@ -1,0 +1,43 @@
+module pickle_database.wire
+
+// Blocking stream helpers shared by the MySQL, PostgreSQL, and MongoDB
+// clients. The std.net Conn interface exposes readSome/writeAll but not
+// readExact, so this module adds the exact-length loop the protocols need.
+
+import * from std.net
+import { append } from pickle_database.bytes
+
+fn readExact(conn: Conn, count: int) -> List<byte> {
+    let out: List<byte> = []
+    var need = count
+    while (need > 0) {
+        let chunk = conn.readSome(need)
+        if (let some(data) = chunk) {
+            if (len(data) == 0) {
+                throw "connection closed while reading " + str(count) + " bytes"
+            }
+            append(out, data)
+            need = need - len(data)
+        } else {
+            throw "connection read failed: " + conn.lastError().toString()
+        }
+    }
+    out
+}
+
+fn writeAll(conn: Conn, data: List<byte>) {
+    if (!conn.writeAll(data)) {
+        throw "connection write failed: " + conn.lastError().toString()
+    }
+}
+
+fn readByte(conn: Conn) -> int {
+    let data = readExact(conn, 1)
+    data[0] as int
+}
+
+fn closeQuietly(conn: Conn?) {
+    if (let some(c) = conn) {
+        c.close()
+    }
+}

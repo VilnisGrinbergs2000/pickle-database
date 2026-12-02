@@ -1,0 +1,706 @@
+module pickle_database.mysql
+
+// MySQL / MariaDB client protocol (protocol 4.1) over TCP, optionally TLS.
+//
+// Supports mysql_native_password and caching_sha2_password fast
+// authentication, plus caching_sha2 full authentication when the connection is
+// protected by TLS. The text protocol (COM_QUERY) is used for statements and
+// parameters are rendered as escaped literals.
+
+import * from std.net
+import { TlsStream } from std.tls
+import { sha1, sha256 } from std.crypto
+import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection } from pickle_database
+import { bindQuestion } from pickle_database.sql
+import { append, appendStr, cstring, u8, u16le, u32le, readU8, readU16le, readU24le, readU32le, readI32le, readI64le, readCString, readLenEncInt, readLenEncString, lenEncInt } from pickle_database.bytes
+import { readExact, writeAll, closeQuietly } from pickle_database.wire
+
+const CLIENT_LONG_PASSWORD: int = 0x00000001
+const CLIENT_LONG_FLAG: int = 0x00000004
+const CLIENT_CONNECT_WITH_DB: int = 0x00000008
+const CLIENT_PROTOCOL_41: int = 0x00000200
+const CLIENT_SSL: int = 0x00000800
+const CLIENT_TRANSACTIONS: int = 0x00002000
+const CLIENT_SECURE_CONNECTION: int = 0x00008000
+const CLIENT_MULTI_RESULTS: int = 0x00020000
+const CLIENT_PLUGIN_AUTH: int = 0x00080000
+
+const UTF8MB4_GENERAL_CI: int = 45
+const BINARY_CHARSET: int = 63
+
+fn xorBytes(a: List<byte>, b: List<byte>) -> List<byte> {
+    let out: List<byte> = []
+    var i = 0
+    while (i < len(a)) {
+        let other = if (i < len(b)) { b[i] as int } else { 0 }
+        out.push((((a[i] as int) ^ other) & 0xFF) as byte)
+        i = i + 1
+    }
+    out
+}
+
+fn nativeScramble(password: string, salt: List<byte>) -> List<byte> {
+    if (password == "") {
+        let empty: List<byte> = []
+        return empty
+    }
+    let stage1 = sha1(bytes(password))
+    let stage2 = sha1(stage1)
+    let mixed: List<byte> = []
+    append(mixed, salt)
+    append(mixed, stage2)
+    let stage3 = sha1(mixed)
+    xorBytes(stage1, stage3)
+}
+
+fn cachingSha2Scramble(password: string, salt: List<byte>) -> List<byte> {
+    if (password == "") {
+        let empty: List<byte> = []
+        return empty
+    }
+    let first = sha256(bytes(password))
+    let second = sha256(first)
+    let mixed: List<byte> = []
+    append(mixed, second)
+    append(mixed, salt)
+    let third = sha256(mixed)
+    xorBytes(first, third)
+}
+
+fn authResponse(plugin: string, password: string, salt: List<byte>) -> List<byte> {
+    if (plugin == "mysql_native_password") {
+        return nativeScramble(password, salt)
+    }
+    if (plugin == "caching_sha2_password") {
+        return cachingSha2Scramble(password, salt)
+    }
+    if (plugin == "mysql_clear_password") {
+        let out = bytes(password)
+        out.push(0 as byte)
+        return out
+    }
+    throw "MySQL: unsupported authentication plugin '" + plugin + "'"
+}
+
+class MysqlColumnMeta {
+    var name: string
+    var type_code: int
+    var charset: int
+
+    constructor(name: string, type_code: int, charset: int) {
+        this.name = name
+        this.type_code = type_code
+        this.charset = charset
+    }
+}
+
+class MysqlConnection implements Connection {
+    var cfg: DbConfig
+    var stream: Conn
+    var raw: TcpStream? = none
+    var is_open: bool = true
+    var seq: int = 0
+    var version: string = ""
+    var tls_active: bool = false
+    var capabilities: int = 0
+    var in_transaction: bool = false
+    var last_error: string = ""
+
+    constructor(cfg: DbConfig, stream: Conn) {
+        this.cfg = cfg
+        this.stream = stream
+    }
+
+    static fn open(cfg: DbConfig) -> MysqlConnection {
+        let tcp = TcpStream.connect(cfg.host, cfg.port, cfg.timeout_ms)
+        var raw: TcpStream
+        if (let some(s) = tcp) {
+            raw = s
+        } else {
+            throw "MySQL: cannot connect to " + cfg.host + ":" + str(cfg.port)
+        }
+        if (cfg.timeout_ms > 0) {
+            raw.setRecvTimeoutMs(cfg.timeout_ms)
+        }
+        let self = MysqlConnection(cfg, raw)
+        self.raw = raw
+        self.handshake()
+        self
+    }
+
+    fn readPacket() -> List<byte> {
+        let head = readExact(this.stream, 4)
+        let size = (head[0] as int) | ((head[1] as int) << 8) | ((head[2] as int) << 16)
+        this.seq = ((head[3] as int) + 1) & 0xFF
+        if (size == 0) {
+            let empty: List<byte> = []
+            return empty
+        }
+        readExact(this.stream, size)
+    }
+
+    fn writePacket(payload: List<byte>) {
+        let packet: List<byte> = []
+        let size = len(payload)
+        packet.push((size & 0xFF) as byte)
+        packet.push(((size >> 8) & 0xFF) as byte)
+        packet.push(((size >> 16) & 0xFF) as byte)
+        packet.push((this.seq & 0xFF) as byte)
+        append(packet, payload)
+        this.seq = (this.seq + 1) & 0xFF
+        writeAll(this.stream, packet)
+    }
+
+    fn handshake() {
+        // Initial handshake packet, sequence 0.
+        let payload = this.readPacket()
+        if (len(payload) > 0 && (payload[0] as int) == 0xFF) {
+            throw "MySQL: " + this.errorFromPacket(payload)
+        }
+        if (len(payload) == 0 || (payload[0] as int) != 10) {
+            throw "MySQL: unsupported handshake version"
+        }
+        var pos = 1
+        let versionPair = readCString(payload, pos)
+        this.version = versionPair[0]
+        pos = versionPair[1]
+        let threadId = readU32le(payload, pos)
+        pos = pos + 4
+        let auth1 = payload.slice(pos, pos + 8)
+        pos = pos + 8
+        pos = pos + 1 // filler
+        var caps = readU16le(payload, pos)
+        pos = pos + 2
+        var authLength = 0
+        if (pos < len(payload)) {
+            pos = pos + 1 // charset
+            pos = pos + 2 // status
+            caps = caps | (readU16le(payload, pos) << 16)
+            pos = pos + 2
+            authLength = readU8(payload, pos)
+            pos = pos + 1
+            pos = pos + 10 // reserved
+        }
+        var auth2: List<byte> = []
+        let part2 = if (authLength > 8) { authLength - 8 } else { 13 }
+        if (pos < len(payload)) {
+            var take = part2
+            if (pos + take > len(payload)) {
+                take = len(payload) - pos
+            }
+            auth2 = payload.slice(pos, pos + take)
+            pos = pos + take
+        }
+        var plugin = "mysql_native_password"
+        if (pos < len(payload)) {
+            let pair = readCString(payload, pos)
+            plugin = pair[0]
+            pos = pair[1]
+        }
+        var salt: List<byte> = []
+        append(salt, auth1)
+        append(salt, auth2)
+        // Strip the trailing NUL that terminates the scramble.
+        if (len(salt) > 0 && (salt[len(salt) - 1] as int) == 0) {
+            salt = salt.slice(0, len(salt) - 1)
+        }
+        if (len(salt) > 20) {
+            salt = salt.slice(0, 20)
+        }
+        this.capabilities = caps
+        var clientCaps = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PLUGIN_AUTH
+        if (this.cfg.database != "") {
+            clientCaps = clientCaps | CLIENT_CONNECT_WITH_DB
+        }
+        let wantTls = this.cfg.tls
+        if (wantTls) {
+            if ((caps & CLIENT_SSL) == 0) {
+                closeQuietly(this.stream)
+                throw "MySQL: server does not advertise TLS support"
+            }
+            clientCaps = clientCaps | CLIENT_SSL
+            let sslRequest: List<byte> = []
+            append(sslRequest, u32le(clientCaps))
+            append(sslRequest, u32le(16777215))
+            append(sslRequest, u8(UTF8MB4_GENERAL_CI))
+            var zeros = 0
+            while (zeros < 23) {
+                sslRequest.push(0 as byte)
+                zeros = zeros + 1
+            }
+            this.writePacket(sslRequest)
+            var plain: TcpStream
+            if (let some(t) = this.raw) {
+                plain = t
+            } else {
+                throw "MySQL: TLS upgrade lost the TCP stream"
+            }
+            let wrapped = TlsStream.wrap(plain, this.cfg.host, this.cfg.tls_verify)
+            if (let some(t) = wrapped) {
+                this.stream = t
+                this.tls_active = true
+            } else {
+                throw "MySQL: TLS handshake failed"
+            }
+        }
+        let auth = authResponse(plugin, this.cfg.password, salt)
+        let response: List<byte> = []
+        append(response, u32le(clientCaps))
+        append(response, u32le(16777215))
+        append(response, u8(UTF8MB4_GENERAL_CI))
+        var zeros = 0
+        while (zeros < 23) {
+            response.push(0 as byte)
+            zeros = zeros + 1
+        }
+        append(response, cstring(this.cfg.user))
+        if (len(auth) > 255) {
+            throw "MySQL: authentication response is too long"
+        }
+        response.push(len(auth) as byte)
+        append(response, auth)
+        if (this.cfg.database != "") {
+            append(response, cstring(this.cfg.database))
+        }
+        append(response, cstring(plugin))
+        this.writePacket(response)
+        this.finishAuth(plugin, salt)
+    }
+
+    fn finishAuth(plugin: string, salt: List<byte>) {
+        var currentPlugin = plugin
+        var authDone = false
+        while (!authDone) {
+            let payload = this.readPacket()
+            if (len(payload) == 0) {
+                throw "MySQL: server closed the connection during authentication"
+            }
+            let header = payload[0] as int
+            if (header == 0x00) {
+                authDone = true
+            } else if (header == 0xFF) {
+                throw "MySQL: " + this.errorFromPacket(payload)
+            } else if (header == 0xFE) {
+                // AuthSwitchRequest: plugin name cstring, then plugin data.
+                let pair = readCString(payload, 1)
+                currentPlugin = pair[0]
+                var data = payload.slice(pair[1], len(payload))
+                if (len(data) > 0 && (data[len(data) - 1] as int) == 0) {
+                    data = data.slice(0, len(data) - 1)
+                }
+                if (len(data) > 20) {
+                    data = data.slice(0, 20)
+                }
+                let reply = authResponse(currentPlugin, this.cfg.password, data)
+                this.writePacket(reply)
+            } else if (header == 0x01) {
+                // AuthMoreData, used by caching_sha2_password.
+                if (len(payload) < 2) {
+                    throw "MySQL: malformed authentication data"
+                }
+                let code = payload[1] as int
+                if (code == 0x03) {
+                    // Fast authentication succeeded; an OK packet follows.
+                } else if (code == 0x04) {
+                    if (!this.tls_active) {
+                        throw "MySQL: caching_sha2_password requires a secure connection for full authentication; add ssl-mode=REQUIRED to the URL"
+                    }
+                    let secret = bytes(this.cfg.password)
+                    secret.push(0 as byte)
+                    this.writePacket(secret)
+                } else {
+                    throw "MySQL: unsupported authentication step " + str(code)
+                }
+            } else {
+                throw "MySQL: unexpected authentication packet 0x" + str(header)
+            }
+        }
+    }
+
+    fn errorFromPacket(payload: List<byte>) -> string {
+        if (len(payload) < 3) {
+            return "malformed error packet"
+        }
+        let code = readU16le(payload, 1)
+        var pos = 3
+        var state = ""
+        if (pos < len(payload) && (payload[pos] as int) == 0x23) {
+            if (pos + 6 <= len(payload)) {
+                state = str(payload.slice(pos + 1, pos + 6))
+                pos = pos + 6
+            }
+        }
+        let message = str(payload.slice(pos, len(payload)))
+        if (state != "") {
+            return "[" + state + "] " + message + " (errno " + str(code) + ")"
+        }
+        "errno " + str(code) + ": " + message
+    }
+
+    fn okCounts(payload: List<byte>) -> (int, int, bool) {
+        // Returns (affected, lastInsertId, hasMoreResults).
+        var pos = 1
+        let affectedPair = readLenEncInt(payload, pos)
+        pos = affectedPair[1]
+        let idPair = readLenEncInt(payload, pos)
+        pos = idPair[1]
+        var status = 0
+        if (pos + 2 <= len(payload)) {
+            status = readU16le(payload, pos)
+        }
+        let more = (status & 0x0008) != 0
+        (affectedPair[0], idPair[0], more)
+    }
+
+    fn readColumnMeta(payload: List<byte>) -> MysqlColumnMeta {
+        var pos = 0
+        let catalog = readLenEncString(payload, pos)
+        pos = catalog[1]
+        let schema = readLenEncString(payload, pos)
+        pos = schema[1]
+        let table = readLenEncString(payload, pos)
+        pos = table[1]
+        let orgTable = readLenEncString(payload, pos)
+        pos = orgTable[1]
+        let name = readLenEncString(payload, pos)
+        pos = name[1]
+        let orgName = readLenEncString(payload, pos)
+        pos = orgName[1]
+        pos = pos + 1 // length of fixed fields, always 0x0C
+        let charset = readU16le(payload, pos)
+        pos = pos + 2
+        pos = pos + 4 // column length
+        let typeCode = readU8(payload, pos)
+        pos = pos + 1
+        pos = pos + 2 // flags
+        pos = pos + 1 // decimals
+        MysqlColumnMeta(name[0], typeCode, charset)
+    }
+
+    fn decodeText(meta: MysqlColumnMeta, raw: List<byte>) -> DbValue {
+        let t = meta.type_code
+        if (t == 0x01 || t == 0x02 || t == 0x03 || t == 0x08 || t == 0x09 || t == 0x0D) {
+            return DbValue.Int(parseIntText(str(raw)))
+        }
+        if (t == 0x04 || t == 0x05) {
+            return DbValue.Float(parseFloatText(str(raw)))
+        }
+        if (t == 0xF5) {
+            return DbValue.Json(str(raw))
+        }
+        if (t == 0x0E) {
+            return DbValue.Bytes(raw)
+        }
+        if (t == 0xF9 || t == 0xFA || t == 0xFB || t == 0xFC || t == 0xFF) {
+            if (meta.charset == BINARY_CHARSET) {
+                return DbValue.Bytes(raw)
+            }
+            return DbValue.Text(str(raw))
+        }
+        if ((t == 0x0F || t == 0xFD || t == 0xFE) && meta.charset == BINARY_CHARSET) {
+            return DbValue.Bytes(raw)
+        }
+        DbValue.Text(str(raw))
+    }
+
+    fn run(sql: string) -> QueryResult {
+        if (!this.is_open) {
+            return QueryResult.fail("MySQL: connection is closed")
+        }
+        this.seq = 0
+        let query = bytes(sql)
+        query.insert(0, 0x03 as byte)
+        this.writePacket(query)
+        let first = this.readPacket()
+        if (len(first) == 0) {
+            return QueryResult.fail("MySQL: server returned an empty packet")
+        }
+        let header = first[0] as int
+        if (header == 0xFF) {
+            let message = this.errorFromPacket(first)
+            this.last_error = message
+            return QueryResult.failCode("MySQL: " + message, "")
+        }
+        if (header == 0x00) {
+            let counts = this.okCounts(first)
+            if (counts[2]) {
+                // Drain any additional result sets.
+                this.drainResults()
+            }
+            return QueryResult(true, [], [], counts[0], counts[1], "", "", 0)
+        }
+        if (header == 0xFB) {
+            return QueryResult.fail("MySQL: LOCAL INFILE requests are not supported")
+        }
+        let countPair = readLenEncInt(first, 0)
+        let columnCount = countPair[0]
+        let metas: List<MysqlColumnMeta> = []
+        var i = 0
+        while (i < columnCount) {
+            let packet = this.readPacket()
+            metas.push(this.readColumnMeta(packet))
+            i = i + 1
+        }
+        // EOF after column definitions (we do not negotiate DEPRECATE_EOF).
+        this.readPacket()
+        let names: List<string> = []
+        let columns: List<Column> = []
+        var ci = 0
+        for (meta in metas) {
+            names.push(meta.name)
+            let typeName = typeNameOf(meta.type_code)
+            columns.push(Column(meta.name, typeName, ci))
+            ci = ci + 1
+        }
+        let rows: List<Row> = []
+        var done = false
+        while (!done) {
+            let packet = this.readPacket()
+            if (len(packet) == 0) {
+                continue
+            }
+            let kind = packet[0] as int
+            if (kind == 0xFE && len(packet) < 9) {
+                done = true
+            } else if (kind == 0xFF) {
+                let message = this.errorFromPacket(packet)
+                this.last_error = message
+                return QueryResult.failCode("MySQL: " + message, "")
+            } else {
+                let values: List<DbValue> = []
+                var pos = 0
+                var col = 0
+                while (col < len(metas)) {
+                    let lengthPair = readLenEncInt(packet, pos)
+                    pos = lengthPair[1]
+                    if (lengthPair[0] < 0) {
+                        values.push(DbValue.Null)
+                    } else {
+                        let raw = packet.slice(pos, pos + lengthPair[0])
+                        pos = pos + lengthPair[0]
+                        values.push(this.decodeText(metas[col], raw))
+                    }
+                    col = col + 1
+                }
+                rows.push(Row(names, values))
+            }
+        }
+        QueryResult(true, columns, rows, 0, 0, "", "", 0)
+    }
+
+    fn drainResults() {
+        // Consume packets until a result set terminator with SERVER_MORE_RESULTS_EXISTS clear.
+        var more = true
+        while (more) {
+            let packet = this.readPacket()
+            if (len(packet) == 0) {
+                return
+            }
+            if ((packet[0] as int) == 0x00) {
+                let counts = this.okCounts(packet)
+                more = counts[2]
+            } else if ((packet[0] as int) == 0xFE && len(packet) < 9) {
+                more = false
+            }
+        }
+    }
+
+    fn query(sql: string) -> QueryResult {
+        this.run(sql)
+    }
+
+    fn queryParams(sql: string, params: List<DbValue>) -> QueryResult {
+        let bound = bindQuestion(sql, params, 1)
+        this.run(bound)
+    }
+
+    fn execute(sql: string) -> QueryResult {
+        this.run(sql)
+    }
+
+    fn executeParams(sql: string, params: List<DbValue>) -> QueryResult {
+        let bound = bindQuestion(sql, params, 1)
+        this.run(bound)
+    }
+
+    fn begin() -> QueryResult {
+        if (this.in_transaction) {
+            return QueryResult.fail("MySQL: a transaction is already open")
+        }
+        let r = this.run("START TRANSACTION")
+        if (r.ok) {
+            this.in_transaction = true
+        }
+        r
+    }
+
+    fn commit() -> QueryResult {
+        if (!this.in_transaction) {
+            return QueryResult.fail("MySQL: no transaction is open")
+        }
+        let r = this.run("COMMIT")
+        if (r.ok) {
+            this.in_transaction = false
+        }
+        r
+    }
+
+    fn rollback() -> QueryResult {
+        if (!this.in_transaction) {
+            return QueryResult.fail("MySQL: no transaction is open")
+        }
+        let r = this.run("ROLLBACK")
+        if (r.ok) {
+            this.in_transaction = false
+        }
+        r
+    }
+
+    fn ping() -> bool {
+        if (!this.is_open) {
+            return false
+        }
+        this.seq = 0
+        this.writePacket([0x0E as byte])
+        let packet = this.readPacket()
+        len(packet) > 0 && (packet[0] as int) == 0x00
+    }
+
+    fn close() {
+        if (this.is_open) {
+            this.is_open = false
+            this.stream.close()
+        }
+    }
+
+    fn isOpen() -> bool {
+        this.is_open
+    }
+
+    fn serverVersion() -> string {
+        this.version
+    }
+
+    fn kind() -> DbKind {
+        if (this.cfg.kind == DbKind.Mariadb) {
+            return DbKind.Mariadb
+        }
+        DbKind.Mysql
+    }
+}
+
+fn parseIntText(text: string) -> int {
+    let s = text.trim()
+    var i = 0
+    var sign = 1
+    if (len(s) > 0 && s[0] == '-') {
+        sign = -1
+        i = 1
+    } else if (len(s) > 0 && s[0] == '+') {
+        i = 1
+    }
+    var value = 0
+    while (i < len(s)) {
+        let c = s[i] as int
+        if (c >= 0x30 && c <= 0x39) {
+            value = value * 10 + (c - 0x30)
+        }
+        i = i + 1
+    }
+    value * sign
+}
+
+fn parseFloatText(text: string) -> float {
+    let s = text.trim()
+    var i = 0
+    var sign = 1.0
+    if (len(s) > 0 && s[0] == '-') {
+        sign = -1.0
+        i = 1
+    } else if (len(s) > 0 && s[0] == '+') {
+        i = 1
+    }
+    var whole = 0.0
+    var frac = 0.0
+    var scale = 1.0
+    while (i < len(s) && s[i] != '.' && s[i] != 'e' && s[i] != 'E') {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            break
+        }
+        whole = whole * 10.0 + ((c - 0x30) as float)
+        i = i + 1
+    }
+    if (i < len(s) && s[i] == '.') {
+        i = i + 1
+        while (i < len(s) && s[i] != 'e' && s[i] != 'E') {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                break
+            }
+            scale = scale * 10.0
+            frac = frac * 10.0 + ((c - 0x30) as float)
+            i = i + 1
+        }
+    }
+    var exp = 0
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
+        i = i + 1
+        var esign = 1
+        if (i < len(s) && s[i] == '-') {
+            esign = -1
+            i = i + 1
+        } else if (i < len(s) && s[i] == '+') {
+            i = i + 1
+        }
+        while (i < len(s)) {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                break
+            }
+            exp = exp * 10 + (c - 0x30)
+            i = i + 1
+        }
+        exp = exp * esign
+    }
+    var value = (whole + frac / scale) * sign
+    if (exp > 0) {
+        var k = 0
+        while (k < exp) {
+            value = value * 10.0
+            k = k + 1
+        }
+    } else if (exp < 0) {
+        var k = 0
+        while (k < -exp) {
+            value = value / 10.0
+            k = k + 1
+        }
+    }
+    value
+}
+
+fn typeNameOf(code: int) -> string {
+    if (code == 0x01) { return "tinyint" }
+    if (code == 0x02) { return "smallint" }
+    if (code == 0x03) { return "int" }
+    if (code == 0x04) { return "float" }
+    if (code == 0x05) { return "double" }
+    if (code == 0x07) { return "timestamp" }
+    if (code == 0x08) { return "bigint" }
+    if (code == 0x09) { return "int24" }
+    if (code == 0x0A) { return "date" }
+    if (code == 0x0B) { return "time" }
+    if (code == 0x0C) { return "datetime" }
+    if (code == 0x0D) { return "year" }
+    if (code == 0x0E) { return "bit" }
+    if (code == 0x0F) { return "varchar" }
+    if (code == 0xF5) { return "json" }
+    if (code == 0xF6) { return "decimal" }
+    if (code == 0xF7) { return "enum" }
+    if (code == 0xF8) { return "set" }
+    if (code == 0xF9 || code == 0xFA || code == 0xFB || code == 0xFC) { return "blob" }
+    if (code == 0xFD) { return "var_string" }
+    if (code == 0xFE) { return "string" }
+    "unknown"
+}

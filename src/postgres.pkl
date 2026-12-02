@@ -1,0 +1,537 @@
+module pickle_database.postgres
+
+// PostgreSQL frontend/backend protocol 3.0 over TCP, optionally wrapped in TLS.
+//
+// Only the simple-query path is used. Parameters are rendered as literals by
+// `pickle_database.sql`, then sent as one Query message, which keeps the
+// implementation small and works with every server from 8.3 onward.
+//
+// Authentication supports AuthenticationOk, cleartext, SCRAM-SHA-256, and
+// SASL final verification. MD5 authentication is rejected with advice to use
+// scram-sha-256, because the standard library has no MD5 implementation.
+
+import * from std.net
+import { TlsStream } from std.tls
+import { decode as hexDecode } from std.encoding.hex
+import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection, valueText } from pickle_database
+import { bindDollar } from pickle_database.sql
+import { append, appendStr, cstring, u8, u32be, readI32be, readU8, readU16be, readCString } from pickle_database.bytes
+import { readExact, writeAll, closeQuietly } from pickle_database.wire
+import { ScramClient } from pickle_database.scram
+
+fn parseIntText(text: string) -> int {
+    let s = text.trim()
+    var i = 0
+    var sign = 1
+    if (len(s) > 0 && s[0] == '-') {
+        sign = -1
+        i = 1
+    } else if (len(s) > 0 && s[0] == '+') {
+        i = 1
+    }
+    var value = 0
+    while (i < len(s)) {
+        let c = s[i] as int
+        if (c >= 0x30 && c <= 0x39) {
+            value = value * 10 + (c - 0x30)
+        }
+        i = i + 1
+    }
+    value * sign
+}
+
+fn parseFloatText(text: string) -> float {
+    let s = text.trim()
+    var i = 0
+    var sign = 1.0
+    if (len(s) > 0 && s[0] == '-') {
+        sign = -1.0
+        i = 1
+    } else if (len(s) > 0 && s[0] == '+') {
+        i = 1
+    }
+    var whole = 0.0
+    var frac = 0.0
+    var scale = 1.0
+    while (i < len(s) && s[i] != '.' && s[i] != 'e' && s[i] != 'E') {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            break
+        }
+        whole = whole * 10.0 + ((c - 0x30) as float)
+        i = i + 1
+    }
+    if (i < len(s) && s[i] == '.') {
+        i = i + 1
+        while (i < len(s) && s[i] != 'e' && s[i] != 'E') {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                break
+            }
+            scale = scale * 10.0
+            frac = frac * 10.0 + ((c - 0x30) as float)
+            i = i + 1
+        }
+    }
+    var exp = 0
+    if (i < len(s) && (s[i] == 'e' || s[i] == 'E')) {
+        i = i + 1
+        var esign = 1
+        if (i < len(s) && s[i] == '-') {
+            esign = -1
+            i = i + 1
+        } else if (i < len(s) && s[i] == '+') {
+            i = i + 1
+        }
+        while (i < len(s)) {
+            let c = s[i] as int
+            if (c < 0x30 || c > 0x39) {
+                break
+            }
+            exp = exp * 10 + (c - 0x30)
+            i = i + 1
+        }
+        exp = exp * esign
+    }
+    var value = (whole + frac / scale) * sign
+    if (exp > 0) {
+        var k = 0
+        while (k < exp) {
+            value = value * 10.0
+            k = k + 1
+        }
+    } else if (exp < 0) {
+        var k = 0
+        while (k < -exp) {
+            value = value / 10.0
+            k = k + 1
+        }
+    }
+    value
+}
+
+fn sendStartup(conn: Conn, payload: List<byte>) {
+    let head = u32be(len(payload) + 4)
+    let packet: List<byte> = []
+    append(packet, head)
+    append(packet, payload)
+    writeAll(conn, packet)
+}
+
+fn sendMessage(conn: Conn, kind: int, payload: List<byte>) {
+    let packet: List<byte> = []
+    append(packet, u8(kind))
+    append(packet, u32be(len(payload) + 4))
+    append(packet, payload)
+    writeAll(conn, packet)
+}
+
+fn sendSimpleQuery(conn: Conn, sql: string) {
+    let payload = bytes(sql)
+    payload.push(0 as byte)
+    sendMessage(conn, 0x51, payload)
+}
+
+fn sendPassword(conn: Conn, password: string) {
+    sendMessage(conn, 0x70, cstring(password))
+}
+
+fn readMessage(conn: Conn) -> (int, List<byte>) {
+    let head = readExact(conn, 5)
+    let kind = readU8(head, 0)
+    let size = readI32be(head, 1)
+    if (size < 4) {
+        throw "PostgreSQL: invalid message length " + str(size)
+    }
+    // A hostile or broken server must not be able to make the client
+    // allocate an unbounded buffer.
+    if (size > 268435456) {
+        throw "PostgreSQL: message exceeds the 256 MiB limit"
+    }
+    let payload = readExact(conn, size - 4)
+    (kind, payload)
+}
+
+fn errorText(payload: List<byte>) -> string {
+    var pos = 0
+    var severity = ""
+    var code = ""
+    var message = ""
+    while (pos < len(payload)) {
+        let field = readU8(payload, pos)
+        pos = pos + 1
+        if (field == 0) {
+            break
+        }
+        let pair = readCString(payload, pos)
+        let value = pair[0]
+        pos = pair[1]
+        if (field == 0x53) {
+            severity = value
+        } else if (field == 0x43) {
+            code = value
+        } else if (field == 0x4D) {
+            message = value
+        }
+    }
+    if (severity == "") {
+        severity = "ERROR"
+    }
+    if (code != "") {
+        return severity + " " + code + ": " + message
+    }
+    severity + ": " + message
+}
+
+fn decodeHexBytes(text: string) -> List<byte> {
+    var body = text
+    if (body.startsWith("\\x")) {
+        body = body.substring(2, len(body))
+    }
+    let decoded = hexDecode(body)
+    if (let some(data) = decoded) {
+        return data
+    }
+    let empty: List<byte> = []
+    empty
+}
+
+fn decodeValue(oid: int, raw: List<byte>) -> DbValue {
+    let text = str(raw)
+    if (oid == 16) {
+        return DbValue.Bool(text == "t" || text == "true")
+    }
+    if (oid == 20 || oid == 21 || oid == 23 || oid == 26 || oid == 28) {
+        return DbValue.Int(parseIntText(text))
+    }
+    if (oid == 700 || oid == 701 || oid == 1700) {
+        return DbValue.Float(parseFloatText(text))
+    }
+    if (oid == 17) {
+        return DbValue.Bytes(decodeHexBytes(text))
+    }
+    if (oid == 114 || oid == 3802) {
+        return DbValue.Json(text)
+    }
+    DbValue.Text(text)
+}
+
+class PostgresConnection implements Connection {
+    var cfg: DbConfig
+    var stream: Conn
+    var is_open: bool = true
+    var backend_pid: int = 0
+    var version: string = ""
+    var in_transaction: bool = false
+    var last_error: string = ""
+
+    constructor(cfg: DbConfig, stream: Conn) {
+        this.cfg = cfg
+        this.stream = stream
+    }
+
+    static fn open(cfg: DbConfig) -> PostgresConnection {
+        let tcp = TcpStream.connect(cfg.host, cfg.port, cfg.timeout_ms)
+        var raw: TcpStream
+        if (let some(s) = tcp) {
+            raw = s
+        } else {
+            throw "PostgreSQL: cannot connect to " + cfg.host + ":" + str(cfg.port)
+        }
+        var conn: Conn = raw
+        if (cfg.tls) {
+            // SSLRequest: length 8, magic 80877103.
+            let request: List<byte> = []
+            append(request, u32be(8))
+            append(request, u32be(80877103))
+            writeAll(raw, request)
+            let answer = readExact(raw, 1)
+            if ((answer[0] as int) != 0x53) {
+                closeQuietly(raw)
+                throw "PostgreSQL: server refused TLS; use sslmode=disable or enable TLS on the server"
+            }
+            let wrapped = TlsStream.wrap(raw, cfg.host, cfg.tls_verify)
+            if (let some(t) = wrapped) {
+                conn = t
+            } else {
+                throw "PostgreSQL: TLS handshake failed"
+            }
+        }
+        let self = PostgresConnection(cfg, conn)
+        self.startup()
+        self.harden()
+        self
+    }
+
+    /// Pin settings that the literal renderer relies on. With
+    /// standard_conforming_strings off, a backslash in a text parameter could
+    /// escape the closing quote of its literal, so force it on and verify the
+    /// server accepted the change.
+    fn harden() {
+        let result = this.run("SET standard_conforming_strings = on; SET client_encoding = 'UTF8'; SET bytea_output = 'hex';")
+        if (!result.ok) {
+            throw "PostgreSQL: could not apply safe client settings: " + result.error
+        }
+        let check = this.run("SHOW standard_conforming_strings")
+        if (check.ok && check.count() > 0) {
+            let row = check.rows[0]
+            if (row.len() > 0) {
+                let value = valueText(row.at(0)).trim().toLower()
+                if (value != "on") {
+                    throw "PostgreSQL: standard_conforming_strings is off; refusing to bind literals"
+                }
+            }
+        }
+    }
+
+    fn startup() {
+        let payload: List<byte> = []
+        append(payload, u32be(196608))
+        append(payload, cstring("user"))
+        append(payload, cstring(this.cfg.user))
+        append(payload, cstring("database"))
+        var database = this.cfg.database
+        if (database == "") {
+            database = this.cfg.user
+        }
+        append(payload, cstring(database))
+        append(payload, cstring("client_encoding"))
+        append(payload, cstring("UTF8"))
+        append(payload, cstring("application_name"))
+        append(payload, cstring(this.cfg.application_name))
+        append(payload, cstring(""))
+        sendStartup(this.stream, payload)
+        var scram: ScramClient? = none
+        var done = false
+        while (!done) {
+            let message = readMessage(this.stream)
+            let kind = message[0]
+            let body = message[1]
+            if (kind == 0x52) {
+                let code = readI32be(body, 0)
+                if (code == 0) {
+                    // AuthenticationOk
+                } else if (code == 3) {
+                    sendPassword(this.stream, this.cfg.password)
+                } else if (code == 5) {
+                    throw "PostgreSQL: server requested MD5 authentication; set password_encryption = 'scram-sha-256' on the server"
+                } else if (code == 10) {
+                    var client = ScramClient(this.cfg.password, this.cfg.user)
+                    scram = client
+                    let mechanism = "SCRAM-SHA-256"
+                    let initial = client.firstMessage()
+                    let response: List<byte> = []
+                    append(response, cstring(mechanism))
+                    append(response, u32be(len(bytes(initial))))
+                    appendStr(response, initial)
+                    sendMessage(this.stream, 0x70, response)
+                } else if (code == 11) {
+                    let serverFirst = str(body.slice(4, len(body)))
+                    var client: ScramClient
+                    if (let some(c) = scram) {
+                        client = c
+                    } else {
+                        throw "PostgreSQL: unexpected SASL continue"
+                    }
+                    let final = client.finalMessage(serverFirst)
+                    sendMessage(this.stream, 0x70, bytes(final))
+                } else if (code == 12) {
+                    let serverFinal = str(body.slice(4, len(body)))
+                    var client: ScramClient
+                    if (let some(c) = scram) {
+                        client = c
+                    } else {
+                        throw "PostgreSQL: unexpected SASL final"
+                    }
+                    if (!client.verify(serverFinal)) {
+                        throw "PostgreSQL: SCRAM server signature mismatch"
+                    }
+                } else {
+                    throw "PostgreSQL: unsupported authentication method " + str(code)
+                }
+            } else if (kind == 0x45) {
+                this.last_error = errorText(body)
+                throw "PostgreSQL: " + this.last_error
+            } else if (kind == 0x53) {
+                let name = readCString(body, 0)
+                let value = readCString(body, name[1])
+                if (name[0] == "server_version") {
+                    this.version = value[0]
+                }
+            } else if (kind == 0x4B) {
+                this.backend_pid = readI32be(body, 0)
+            } else if (kind == 0x5A) {
+                done = true
+            }
+        }
+    }
+
+    fn query(sql: string) -> QueryResult {
+        this.run(sql)
+    }
+
+    fn queryParams(sql: string, params: List<DbValue>) -> QueryResult {
+        let bound = bindDollar(sql, params)
+        this.run(bound)
+    }
+
+    fn execute(sql: string) -> QueryResult {
+        this.run(sql)
+    }
+
+    fn executeParams(sql: string, params: List<DbValue>) -> QueryResult {
+        let bound = bindDollar(sql, params)
+        this.run(bound)
+    }
+
+    fn run(sql: string) -> QueryResult {
+        if (!this.is_open) {
+            return QueryResult.fail("PostgreSQL: connection is closed")
+        }
+        sendSimpleQuery(this.stream, sql)
+        let names: List<string> = []
+        let oids: List<int> = []
+        let typed: List<string> = []
+        let rows: List<Row> = []
+        var affected = 0
+        var error = ""
+        var finished = false
+        while (!finished) {
+            let message = readMessage(this.stream)
+            let kind = message[0]
+            let body = message[1]
+            if (kind == 0x54) {
+                // RowDescription: a new result set starts here.
+                names.clear()
+                oids.clear()
+                typed.clear()
+                let count = readU16be(body, 0)
+                var pos = 2
+                var i = 0
+                while (i < count) {
+                    let pair = readCString(body, pos)
+                    let name = pair[0]
+                    pos = pair[1]
+                    let tableOid = readI32be(body, pos)
+                    let attr = readU16be(body, pos + 4)
+                    let oid = readI32be(body, pos + 6)
+                    let size = readU16be(body, pos + 10)
+                    let modifier = readI32be(body, pos + 12)
+                    let format = readU16be(body, pos + 16)
+                    pos = pos + 18
+                    names.push(name)
+                    oids.push(oid)
+                    typed.push(str(oid))
+                    i = i + 1
+                }
+            } else if (kind == 0x44) {
+                let count = readU16be(body, 0)
+                var pos = 2
+                let values: List<DbValue> = []
+                var i = 0
+                while (i < count) {
+                    let size = readI32be(body, pos)
+                    pos = pos + 4
+                    if (size < 0) {
+                        values.push(DbValue.Null)
+                    } else {
+                        let raw = body.slice(pos, pos + size)
+                        pos = pos + size
+                        let oid = if (i < len(oids)) { oids[i] } else { 25 }
+                        values.push(decodeValue(oid, raw))
+                    }
+                    i = i + 1
+                }
+                rows.push(Row(names, values))
+            } else if (kind == 0x43) {
+                let tag = str(body)
+                let parts = tag.trim().split(" ")
+                if (len(parts) > 0) {
+                    let last = parts[len(parts) - 1]
+                    let parsed = parseIntText(last)
+                    if (parsed > 0) {
+                        affected = parsed
+                    }
+                }
+            } else if (kind == 0x45) {
+                error = errorText(body)
+            } else if (kind == 0x5A) {
+                finished = true
+            } else {
+                // ParameterStatus, NoticeResponse, NotificationResponse,
+                // EmptyQueryResponse, and NoData carry nothing we need.
+            }
+        }
+        if (error != "") {
+            this.last_error = error
+            return QueryResult.failCode("PostgreSQL: " + error, "")
+        }
+        let columns: List<Column> = []
+        var idx = 0
+        for (name in names) {
+            columns.push(Column(name, typed[idx], idx))
+            idx = idx + 1
+        }
+        let result = QueryResult(true, columns, rows, affected, 0, "", "", 0)
+        result
+    }
+
+    fn begin() -> QueryResult {
+        if (this.in_transaction) {
+            return QueryResult.fail("PostgreSQL: a transaction is already open")
+        }
+        let r = this.run("BEGIN")
+        if (r.ok) {
+            this.in_transaction = true
+        }
+        r
+    }
+
+    fn commit() -> QueryResult {
+        if (!this.in_transaction) {
+            return QueryResult.fail("PostgreSQL: no transaction is open")
+        }
+        let r = this.run("COMMIT")
+        if (r.ok) {
+            this.in_transaction = false
+        }
+        r
+    }
+
+    fn rollback() -> QueryResult {
+        if (!this.in_transaction) {
+            return QueryResult.fail("PostgreSQL: no transaction is open")
+        }
+        let r = this.run("ROLLBACK")
+        if (r.ok) {
+            this.in_transaction = false
+        }
+        r
+    }
+
+    fn ping() -> bool {
+        if (!this.is_open) {
+            return false
+        }
+        this.run("SELECT 1").ok
+    }
+
+    fn close() {
+        if (this.is_open) {
+            this.is_open = false
+            this.stream.close()
+        }
+    }
+
+    fn isOpen() -> bool {
+        this.is_open
+    }
+
+    fn serverVersion() -> string {
+        this.version
+    }
+
+    fn kind() -> DbKind {
+        DbKind.Postgres
+    }
+}

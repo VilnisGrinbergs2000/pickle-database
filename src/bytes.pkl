@@ -1,0 +1,263 @@
+module pickle_database.bytes
+
+// Byte-buffer helpers shared by the wire protocols.
+//
+// PickleScript strings are immutable UTF-8, so protocol buffers are built as
+// List<byte>. Every append function mutates the list it is given.
+
+fn emptyBytes() -> List<byte> {
+    bytes("")
+}
+
+fn append(dst: List<byte>, src: List<byte>) {
+    for (b in src) {
+        dst.push(b)
+    }
+}
+
+fn appendByte(dst: List<byte>, value: int) {
+    dst.push((value & 0xFF) as byte)
+}
+
+fn appendStr(dst: List<byte>, text: string) {
+    append(dst, bytes(text))
+}
+
+fn cstring(text: string) -> List<byte> {
+    let out = bytes(text)
+    out.push(0 as byte)
+    out
+}
+
+fn u8(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push((value & 0xFF) as byte)
+    out
+}
+
+fn u16be(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push(((value >> 8) & 0xFF) as byte)
+    out.push((value & 0xFF) as byte)
+    out
+}
+
+fn u16le(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push((value & 0xFF) as byte)
+    out.push(((value >> 8) & 0xFF) as byte)
+    out
+}
+
+fn u24le(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push((value & 0xFF) as byte)
+    out.push(((value >> 8) & 0xFF) as byte)
+    out.push(((value >> 16) & 0xFF) as byte)
+    out
+}
+
+fn u32be(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push(((value >> 24) & 0xFF) as byte)
+    out.push(((value >> 16) & 0xFF) as byte)
+    out.push(((value >> 8) & 0xFF) as byte)
+    out.push((value & 0xFF) as byte)
+    out
+}
+
+fn u32le(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push((value & 0xFF) as byte)
+    out.push(((value >> 8) & 0xFF) as byte)
+    out.push(((value >> 16) & 0xFF) as byte)
+    out.push(((value >> 24) & 0xFF) as byte)
+    out
+}
+
+fn u64be(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push(((value >> 56) & 0xFF) as byte)
+    out.push(((value >> 48) & 0xFF) as byte)
+    out.push(((value >> 40) & 0xFF) as byte)
+    out.push(((value >> 32) & 0xFF) as byte)
+    out.push(((value >> 24) & 0xFF) as byte)
+    out.push(((value >> 16) & 0xFF) as byte)
+    out.push(((value >> 8) & 0xFF) as byte)
+    out.push((value & 0xFF) as byte)
+    out
+}
+
+fn u64le(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push((value & 0xFF) as byte)
+    out.push(((value >> 8) & 0xFF) as byte)
+    out.push(((value >> 16) & 0xFF) as byte)
+    out.push(((value >> 24) & 0xFF) as byte)
+    out.push(((value >> 32) & 0xFF) as byte)
+    out.push(((value >> 40) & 0xFF) as byte)
+    out.push(((value >> 48) & 0xFF) as byte)
+    out.push(((value >> 56) & 0xFF) as byte)
+    out
+}
+
+fn readU8(data: List<byte>, off: int) -> int {
+    data[off] as int
+}
+
+fn readU16be(data: List<byte>, off: int) -> int {
+    ((data[off] as int) << 8) | (data[off + 1] as int)
+}
+
+fn readU16le(data: List<byte>, off: int) -> int {
+    (data[off] as int) | ((data[off + 1] as int) << 8)
+}
+
+fn readU24le(data: List<byte>, off: int) -> int {
+    (data[off] as int) | ((data[off + 1] as int) << 8) | ((data[off + 2] as int) << 16)
+}
+
+fn readU32be(data: List<byte>, off: int) -> int {
+    ((data[off] as int) << 24) | ((data[off + 1] as int) << 16) | ((data[off + 2] as int) << 8) | (data[off + 3] as int)
+}
+
+fn readU32le(data: List<byte>, off: int) -> int {
+    (data[off] as int) | ((data[off + 1] as int) << 8) | ((data[off + 2] as int) << 16) | ((data[off + 3] as int) << 24)
+}
+
+fn readI32be(data: List<byte>, off: int) -> int {
+    let v = readU32be(data, off)
+    if (v >= 0x80000000) {
+        return v - 0x100000000
+    }
+    v
+}
+
+fn readI32le(data: List<byte>, off: int) -> int {
+    let v = readU32le(data, off)
+    if (v >= 0x80000000) {
+        return v - 0x100000000
+    }
+    v
+}
+
+fn readI64be(data: List<byte>, off: int) -> int {
+    let hi = readU32be(data, off)
+    let lo = readU32be(data, off + 4)
+    // Values above 2^63 are represented as negative two's-complement values.
+    if (hi >= 0x80000000) {
+        return ((hi - 0x100000000) * 0x100000000) + lo
+    }
+    hi * 0x100000000 + lo
+}
+
+fn readI64le(data: List<byte>, off: int) -> int {
+    let lo = readU32le(data, off)
+    let hi = readU32le(data, off + 4)
+    if (hi >= 0x80000000) {
+        return ((hi - 0x100000000) * 0x100000000) + lo
+    }
+    hi * 0x100000000 + lo
+}
+
+fn readCString(data: List<byte>, off: int) -> (string, int) {
+    var i = off
+    while (i < len(data) && data[i] != 0) {
+        i = i + 1
+    }
+    let text = str(data.slice(off, i))
+    (text, i + 1)
+}
+
+fn readBytes(data: List<byte>, off: int, count: int) -> List<byte> {
+    data.slice(off, off + count)
+}
+
+fn concat(a: List<byte>, b: List<byte>) -> List<byte> {
+    let out: List<byte> = []
+    append(out, a)
+    append(out, b)
+    out
+}
+
+fn equalsBytes(a: List<byte>, b: List<byte>) -> bool {
+    if (len(a) != len(b)) {
+        return false
+    }
+    var i = 0
+    while (i < len(a)) {
+        if (a[i] != b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn indexOfByte(data: List<byte>, value: int) -> int {
+    var i = 0
+    while (i < len(data)) {
+        if ((data[i] as int) == value) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// MySQL length-encoded integer. Returns (value, nextOffset); NULL is -1.
+fn readLenEncInt(data: List<byte>, off: int) -> (int, int) {
+    let first = data[off] as int
+    if (first < 0xFB) {
+        return (first, off + 1)
+    }
+    if (first == 0xFB) {
+        return (-1, off + 1)
+    }
+    if (first == 0xFC) {
+        return ((data[off + 1] as int) | ((data[off + 2] as int) << 8), off + 3)
+    }
+    if (first == 0xFD) {
+        return ((data[off + 1] as int) | ((data[off + 2] as int) << 8) | ((data[off + 3] as int) << 16), off + 4)
+    }
+    if (first == 0xFE) {
+        return (readI64le(data, off + 1), off + 9)
+    }
+    (-1, off + 1)
+}
+
+fn lenEncInt(value: int) -> List<byte> {
+    let out: List<byte> = []
+    if (value < 0) {
+        out.push(0xFB as byte)
+    } else if (value < 0xFB) {
+        out.push(value as byte)
+    } else if (value <= 0xFFFF) {
+        out.push(0xFC as byte)
+        append(out, u16le(value))
+    } else if (value <= 0xFFFFFF) {
+        out.push(0xFD as byte)
+        append(out, u24le(value))
+    } else {
+        out.push(0xFE as byte)
+        append(out, u64le(value))
+    }
+    out
+}
+
+fn lenEncStr(text: string) -> List<byte> {
+    let raw = bytes(text)
+    let out = lenEncInt(len(raw))
+    append(out, raw)
+    out
+}
+
+fn readLenEncString(data: List<byte>, off: int) -> (string, int) {
+    let pair = readLenEncInt(data, off)
+    let length = pair[0]
+    let next = pair[1]
+    if (length < 0) {
+        return ("", next)
+    }
+    (str(data.slice(next, next + length)), next + length)
+}

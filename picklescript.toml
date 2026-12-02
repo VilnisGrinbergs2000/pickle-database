@@ -1,0 +1,23 @@
+[package]
+name = "vilnisgrinbergs2000/pickle-database"
+version = "0.1.0"
+description = "MySQL, MariaDB, PostgreSQL, SQLite, and MongoDB drivers for PickleScript."
+authors = ["Vilnis Grinbergs"]
+license = "MIT"
+repository = "https://github.com/VilnisGrinbergs2000/pickle-database"
+keywords = ["database", "mysql", "mariadb", "postgresql", "sqlite", "mongodb", "sql"]
+
+[paths]
+packages = ".pickle/packages"
+cache = ".pickle/cache"
+registry = ".pickle/registry"
+
+[registry]
+default = "https://picklescript.dpdns.org/api"
+
+[workspace]
+members = [
+    { name = "pickle_database", path = "src" },
+]
+
+[dependencies]

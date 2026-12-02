@@ -1,0 +1,156 @@
+module pickle_database.scram
+
+// SCRAM-SHA-256 (RFC 5802 / RFC 7677), shared by PostgreSQL SASL and
+// MongoDB's saslStart/saslContinue exchange.
+//
+// The stdlib provides SHA-256, HMAC-SHA256, and CSPRNG bytes but no PBKDF2,
+// so this module implements the single-block PBKDF2-HMAC-SHA256 that SCRAM
+// uses.
+
+import { sha256, hmacSha256, constantTimeEquals, randomBytes } from std.crypto
+import { encode, decode, encodeUrl } from std.encoding.base64
+import { append } from pickle_database.bytes
+
+fn copyBytes(data: List<byte>) -> List<byte> {
+    let out: List<byte> = []
+    append(out, data)
+    out
+}
+
+fn xorBytes(a: List<byte>, b: List<byte>) -> List<byte> {
+    let out: List<byte> = []
+    var i = 0
+    while (i < len(a) && i < len(b)) {
+        out.push(((a[i] as int) ^ (b[i] as int)) as byte)
+        i = i + 1
+    }
+    out
+}
+
+fn parseInt(text: string) -> int? {
+    let s = text.trim()
+    if (len(s) == 0) {
+        return none
+    }
+    var value = 0
+    var i = 0
+    while (i < len(s)) {
+        let c = s[i] as int
+        if (c < 0x30 || c > 0x39) {
+            return none
+        }
+        value = value * 10 + (c - 0x30)
+        i = i + 1
+    }
+    value
+}
+
+fn escapeUsername(name: string) -> string {
+    name.replace("=", "=3D").replace(",", "=2C")
+}
+
+fn attrValue(message: string, name: string) -> string? {
+    let prefix = name + "="
+    for (part in message.split(",")) {
+        if (part.startsWith(prefix)) {
+            return part.substring(len(prefix), len(part))
+        }
+    }
+    none
+}
+
+/// PBKDF2-HMAC-SHA256 producing one 32-byte block.
+fn pbkdf2(password: List<byte>, salt: List<byte>, iterations: int) -> List<byte> {
+    let block = copyBytes(salt)
+    block.push(0 as byte)
+    block.push(0 as byte)
+    block.push(0 as byte)
+    block.push(1 as byte)
+    var u = hmacSha256(password, block)
+    let out = copyBytes(u)
+    var i = 1
+    while (i < iterations) {
+        u = hmacSha256(password, u)
+        var j = 0
+        while (j < len(out)) {
+            out[j] = (((out[j] as int) ^ (u[j] as int)) & 0xFF) as byte
+            j = j + 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// A client-side SCRAM-SHA-256 conversation.
+class ScramClient {
+    var password: string
+    var username: string
+    var nonce: string
+    var client_first_bare: string
+    var expected_server_sig: string = ""
+
+    constructor(password: string, username: string) {
+        this.password = password
+        this.username = username
+        let randomness = randomBytes(18)
+        if (let some(data) = randomness) {
+            this.nonce = encodeUrl(data)
+        } else {
+            throw "SCRAM: no system randomness available"
+        }
+        this.client_first_bare = "n=" + escapeUsername(username) + ",r=" + this.nonce
+    }
+
+    fn firstMessage() -> string {
+        "n,," + this.client_first_bare
+    }
+
+    /// Consume the server-first message and return the client-final message
+    /// including the proof.
+    fn finalMessage(server_first: string) -> string {
+        let combined = attrValue(server_first, "r").unwrapOr("")
+        if (!combined.startsWith(this.nonce)) {
+            throw "SCRAM: server nonce does not extend the client nonce"
+        }
+        let saltText = attrValue(server_first, "s").unwrapOr("")
+        if (saltText == "") {
+            throw "SCRAM: server-first message has no salt"
+        }
+        let salt = decode(saltText)
+        var saltBytes: List<byte> = []
+        if (let some(s) = salt) {
+            saltBytes = s
+        } else {
+            throw "SCRAM: server salt is not valid base64"
+        }
+        var iterations = parseInt(attrValue(server_first, "i").unwrapOr("")).unwrapOr(4096)
+        if (iterations < 1) {
+            iterations = 1
+        }
+        if (iterations > 1000000) {
+            throw "SCRAM: iteration count is unreasonably large"
+        }
+        let salted = pbkdf2(bytes(this.password), saltBytes, iterations)
+        let client_key = hmacSha256(salted, bytes("Client Key"))
+        let stored_key = sha256(client_key)
+        let without_proof = "c=biws,r=" + combined
+        let auth_message = this.client_first_bare + "," + server_first + "," + without_proof
+        let client_signature = hmacSha256(stored_key, bytes(auth_message))
+        let proof = xorBytes(client_key, client_signature)
+        let server_key = hmacSha256(salted, bytes("Server Key"))
+        this.expected_server_sig = encode(hmacSha256(server_key, bytes(auth_message)))
+        without_proof + ",p=" + encode(proof)
+    }
+
+    /// Verify the server-final message (`v=<signature>`).
+    fn verify(server_final: string) -> bool {
+        if (server_final.startsWith("e=")) {
+            return false
+        }
+        let value = attrValue(server_final, "v").unwrapOr("")
+        if (value == "") {
+            return false
+        }
+        constantTimeEquals(bytes(value), bytes(this.expected_server_sig))
+    }
+}

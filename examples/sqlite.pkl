@@ -1,0 +1,19 @@
+// SQLite: no server. The `sqlite3` shell must be on PATH.
+//
+//   pklc run examples/sqlite.pkl
+
+import { open, DbValue } from pickle_database
+
+fn main() {
+    let conn = open("sqlite:///C:/data/example.db")
+
+    conn.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")
+    let inserted = conn.executeParams("INSERT INTO users (name) VALUES (?)", [DbValue.Text("Ada")])
+    println("inserted id: " + str(inserted.last_id))
+
+    for (row in conn.query("SELECT id, name FROM users ORDER BY id").rows) {
+        println(str(row.intOr("id", 0)) + " " + row.textOr("name", ""))
+    }
+
+    conn.close()
+}
