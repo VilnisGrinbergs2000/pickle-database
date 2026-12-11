@@ -13,7 +13,7 @@ cache = ".pickle/cache"
 registry = ".pickle/registry"
 
 [registry]
-default = "https://picklescript.dpdns.org/api"
+default = "https://picklescript.xyz/api"
 
 [workspace]
 members = [
