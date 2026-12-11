@@ -1,6 +1,6 @@
 # pickle-database
 
-Five database drivers for [PickleScript](https://picklescript.dpdns.org):
+Five database drivers for [PickleScript](https://picklescript.xyz):
 MySQL, MariaDB, PostgreSQL, SQLite, and MongoDB. They share one small
 interface and use nothing outside the standard library.
 
