@@ -54,9 +54,11 @@ test fn invalid_scheme_throws() {
 }
 
 test fn config_rejects_nul() {
+    // A real NUL byte, not the literal text that the \u escape produces.
+    let path = "sqlite:///tmp/a" + str([0 as byte]) + "b.db"
     var caught = false
     try {
-        parseConfig("sqlite:///tmp/a\u0000b.db")
+        parseConfig(path)
     } catch (e) {
         caught = true
     }

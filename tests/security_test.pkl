@@ -1,0 +1,287 @@
+module tests.security_test
+
+// Regression tests for the hardening work: malformed wire data must raise a
+// clear error instead of reading out of bounds, looping forever, or silently
+// truncating a value.
+
+import { Bson, BsonField, encodeDoc, decodeDoc, docFromJsonText } from pickle_database.bson
+import { bindQuestion, bindDollar } from pickle_database.sql
+import { DbValue, Row } from pickle_database
+import { parseUrl } from pickle_database.url
+import { ScramClient } from pickle_database.scram
+import { readCString, readU32le, hasNul, equalsBytes } from pickle_database.bytes
+import { encode } from std.encoding.base64
+
+fn oneByte(value: int) -> List<byte> {
+    let out: List<byte> = []
+    out.push((value & 0xFF) as byte)
+    out
+}
+
+/// Build a document with a declared `size` and the given body bytes.
+fn sizedDoc(size: int, body: List<byte>) -> List<byte> {
+    let out: List<byte> = []
+    out.push((size & 0xFF) as byte)
+    out.push(((size >> 8) & 0xFF) as byte)
+    out.push(((size >> 16) & 0xFF) as byte)
+    out.push(((size >> 24) & 0xFF) as byte)
+    for (b in body) {
+        out.push(b)
+    }
+    out
+}
+
+fn nul() -> string {
+    str([0 as byte])
+}
+
+test fn bson_rejects_truncated_document() {
+    var caught = false
+    try {
+        decodeDoc(sizedDoc(100, oneByte(0)))
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_invalid_size() {
+    var caught = false
+    try {
+        decodeDoc(sizedDoc(-1, bytes("")))
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_missing_terminator() {
+    var caught = false
+    try {
+        decodeDoc(sizedDoc(5, oneByte(1)))
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_element_past_document() {
+    // int32 element with only one byte of payload
+    let body: List<byte> = []
+    body.push(0x10 as byte)
+    body.push(0x61 as byte)
+    body.push(0 as byte)
+    body.push(1 as byte)
+    var caught = false
+    try {
+        decodeDoc(sizedDoc(8, body))
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_binary_overrun() {
+    let body: List<byte> = []
+    body.push(0x05 as byte)   // binary
+    body.push(0x61 as byte)   // key "a"
+    body.push(0 as byte)
+    body.push(100 as byte)    // length 100
+    body.push(0 as byte)
+    body.push(0 as byte)
+    body.push(0 as byte)
+    body.push(0 as byte)      // subtype 0
+    var caught = false
+    try {
+        decodeDoc(sizedDoc(13, body))
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_negative_code_with_scope() {
+    let body: List<byte> = []
+    body.push(0x0F as byte)   // code with scope
+    body.push(0x61 as byte)
+    body.push(0 as byte)
+    body.push(1 as byte)      // total length 1, below the minimum
+    body.push(0 as byte)
+    body.push(0 as byte)
+    body.push(0 as byte)
+    var caught = false
+    try {
+        decodeDoc(sizedDoc(11, body))
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_deep_nesting() {
+    var doc: List<byte> = sizedDoc(5, bytes(""))
+    var level = 0
+    while (level < 70) {
+        let body: List<byte> = []
+        body.push(0x03 as byte)   // embedded document
+        body.push(0x61 as byte)   // key "a"
+        body.push(0 as byte)
+        for (b in doc) {
+            body.push(b)
+        }
+        body.push(0 as byte)
+        doc = sizedDoc(len(body) + 4, body)
+        level = level + 1
+    }
+    var caught = false
+    try {
+        decodeDoc(doc)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_nul_in_field_name() {
+    var caught = false
+    try {
+        encodeDoc([BsonField("a" + nul() + "b", Bson.Int(1))])
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_invalid_object_id() {
+    var caught = false
+    try {
+        encodeDoc([BsonField("x", Bson.ObjectId("not-hex"))])
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+    caught = false
+    try {
+        docFromJsonText("{{\"x\":{{\"$oid\":\"zz\"}}}}")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bson_rejects_decimal_text() {
+    var caught = false
+    try {
+        docFromJsonText("{{\"x\":{{\"$numberDecimal\":\"1.5\"}}}}")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn sql_rejects_nul_text_parameter() {
+    var caught = false
+    try {
+        bindQuestion("SELECT ?", [DbValue.Text("a" + nul() + "b")], 3)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn sql_rejects_nul_query_text() {
+    var caught = false
+    try {
+        bindQuestion("SELECT 'a" + nul() + "b', ?", [DbValue.Int(1)], 3)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn postgres_escape_string_hides_placeholders() {
+    let out = bindDollar("SELECT E'it\\'s $1', $1", [DbValue.Text("x")])
+    expect(out).toBe("SELECT E'it\\'s $1', 'x'")
+}
+
+test fn sqlite_bracket_identifier_hides_placeholder() {
+    let out = bindQuestion("SELECT [a?], ?", [DbValue.Int(1)], 3)
+    expect(out).toBe("SELECT [a?], 1")
+}
+
+test fn url_rejects_nul_and_bad_scheme() {
+    expect(parseUrl("sqlite:///a" + nul() + "b.db").ok).toBe(false)
+    expect(parseUrl("re pro://host/db").ok).toBe(false)
+}
+
+test fn scram_rejects_mandatory_extension() {
+    let client = ScramClient("pw", "user")
+    let serverFirst = "m=ext,r=" + client.nonce + "X,s=" + encode(bytes("salt")) + ",i=4096"
+    var caught = false
+    try {
+        client.finalMessage(serverFirst)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn scram_rejects_nonce_echo() {
+    let client = ScramClient("pw", "user")
+    let serverFirst = "r=" + client.nonce + ",s=" + encode(bytes("salt")) + ",i=4096"
+    var caught = false
+    try {
+        client.finalMessage(serverFirst)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn scram_rejects_weak_iterations() {
+    let client = ScramClient("pw", "user")
+    let serverFirst = "r=" + client.nonce + "X,s=" + encode(bytes("salt")) + ",i=1"
+    var caught = false
+    try {
+        client.finalMessage(serverFirst)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn bytes_reject_short_reads() {
+    var caught = false
+    try {
+        readU32le(oneByte(0), 0)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+    caught = false
+    try {
+        readCString(bytes("abc"), 0)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn row_at_is_bounds_checked() {
+    let row = Row([], [])
+    var caught = false
+    try {
+        row.at(0)
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn byte_equality_matches() {
+    expect(equalsBytes(bytes("abc"), bytes("abc"))).toBe(true)
+    expect(equalsBytes(bytes("abc"), bytes("abd"))).toBe(false)
+    expect(equalsBytes(bytes("abc"), bytes("ab"))).toBe(false)
+    expect(hasNul("a" + nul() + "b")).toBe(true)
+    expect(hasNul("plain")).toBe(false)
+}

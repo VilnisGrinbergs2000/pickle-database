@@ -108,8 +108,17 @@ class ScramClient {
     /// Consume the server-first message and return the client-final message
     /// including the proof.
     fn finalMessage(server_first: string) -> string {
+        // RFC 5802: an unknown mandatory extension (m=) must abort the
+        // exchange rather than be ignored.
+        for (part in server_first.split(",")) {
+            if (part.startsWith("m=")) {
+                throw "SCRAM: server requested an unsupported mandatory extension"
+            }
+        }
         let combined = attrValue(server_first, "r").unwrapOr("")
-        if (!combined.startsWith(this.nonce)) {
+        // The server nonce must extend the client nonce by at least one byte;
+        // an echo would let a replayed server-first message through.
+        if (!combined.startsWith(this.nonce) || len(combined) <= len(this.nonce)) {
             throw "SCRAM: server nonce does not extend the client nonce"
         }
         let saltText = attrValue(server_first, "s").unwrapOr("")
@@ -123,9 +132,21 @@ class ScramClient {
         } else {
             throw "SCRAM: server salt is not valid base64"
         }
-        var iterations = parseInt(attrValue(server_first, "i").unwrapOr("")).unwrapOr(4096)
-        if (iterations < 1) {
-            iterations = 1
+        if (len(saltBytes) == 0) {
+            throw "SCRAM: server salt is empty"
+        }
+        if (len(saltBytes) > 1024) {
+            throw "SCRAM: server salt is unreasonably large"
+        }
+        let iterationText = attrValue(server_first, "i").unwrapOr("")
+        if (iterationText == "") {
+            throw "SCRAM: server-first message has no iteration count"
+        }
+        let iterations = parseInt(iterationText).unwrapOr(0)
+        // RFC 7677 requires at least 4096 iterations. A lower count makes an
+        // offline attack on the captured proof cheap.
+        if (iterations < 4096) {
+            throw "SCRAM: iteration count " + str(iterations) + " is below the 4096 minimum"
         }
         if (iterations > 1000000) {
             throw "SCRAM: iteration count is unreasonably large"

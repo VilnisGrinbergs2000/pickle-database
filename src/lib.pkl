@@ -17,7 +17,7 @@ import { PostgresConnection } from pickle_database.postgres
 import { SqliteConnection } from pickle_database.sqlite
 import { MongoConnection } from pickle_database.mongo
 
-const VERSION: string = "0.1.0"
+const VERSION: string = "0.1.1"
 
 /// The database engine behind a connection.
 enum DbKind {
@@ -268,6 +268,9 @@ class Row {
     }
 
     fn at(index: int) -> DbValue {
+        if (index < 0 || index >= len(this.values)) {
+            throw "row: column index " + str(index) + " is out of range"
+        }
         this.values[index]
     }
 

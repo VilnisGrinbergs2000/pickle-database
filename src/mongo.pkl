@@ -19,7 +19,7 @@ import * from std.net
 import { TlsStream } from std.tls
 import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection } from pickle_database
 import { Bson, BsonField, encodeDoc, decodeDocAt, toJson, docFromJsonText } from pickle_database.bson
-import { append, u32le, readU8, readI32le, readU32le } from pickle_database.bytes
+import { append, u32le, readU8, readI32le, readU32le, requireRange } from pickle_database.bytes
 import { readExact, writeAll, closeQuietly } from pickle_database.wire
 import { ScramClient } from pickle_database.scram
 
@@ -99,6 +99,10 @@ fn isOk(v: Bson) -> bool {
     if (let some(items) = docItems(v)) {
         if (let some(n) = longOf(fieldOf(items, "ok"))) {
             return n != 0
+        }
+        // Some server versions and proxies answer with a boolean.
+        if (let some(b) = boolOf(fieldOf(items, "ok"))) {
+            return b
         }
     }
     false
@@ -440,9 +444,10 @@ class MongoConnection implements Connection {
             throw "MongoDB: connection is closed"
         }
         let doc = encodeDoc(fields)
+        let sentId = this.request_id
         let message: List<byte> = []
         append(message, u32le(16 + 4 + 1 + len(doc)))
-        append(message, u32le(this.request_id))
+        append(message, u32le(sentId))
         this.request_id = (this.request_id + 1) & 0x7FFFFFFF
         append(message, u32le(0))
         append(message, u32le(OP_MSG))
@@ -457,15 +462,24 @@ class MongoConnection implements Connection {
         if (length < 16 || length > 64 * 1024 * 1024) {
             throw "MongoDB: invalid reply length " + str(length)
         }
+        if (responseTo != sentId) {
+            throw "MongoDB: reply does not match the outstanding request"
+        }
         let body = readExact(this.stream, length - 16)
         if (opCode != OP_MSG) {
             throw "MongoDB: unexpected reply opcode " + str(opCode)
+        }
+        if (len(body) < 5) {
+            throw "MongoDB: reply body is too short"
         }
         let flags = readU32le(body, 0)
         var pos = 4
         // Skip checksum when present.
         var end = len(body)
-        if ((flags & 1) != 0 && end >= 4) {
+        if ((flags & 1) != 0) {
+            if (end < 9) {
+                throw "MongoDB: reply is too short for its checksum"
+            }
             end = end - 4
         }
         while (pos < end) {
@@ -476,7 +490,11 @@ class MongoConnection implements Connection {
                 return decoded[0]
             }
             if (kind == 1) {
+                requireRange(body, pos, 4, "OP_MSG section size")
                 let sectionSize = readI32le(body, pos)
+                if (sectionSize < 4 || sectionSize > end - pos) {
+                    throw "MongoDB: invalid OP_MSG section size " + str(sectionSize)
+                }
                 pos = pos + sectionSize
             } else {
                 throw "MongoDB: unknown OP_MSG section " + str(kind)

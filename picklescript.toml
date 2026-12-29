@@ -1,6 +1,6 @@
 [package]
 name = "vilnisgrinbergs2000/pickle-database"
-version = "0.1.0"
+version = "0.1.1"
 description = "MySQL, MariaDB, PostgreSQL, SQLite, and MongoDB drivers for PickleScript."
 authors = ["Vilnis Grinbergs"]
 license = "MIT"

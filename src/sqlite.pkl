@@ -15,6 +15,7 @@ import { Proc, Result } from std.process
 import { parse, stringify, Json } from std.json
 import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection } from pickle_database
 import { bindQuestion } from pickle_database.sql
+import { hasNul } from pickle_database.bytes
 
 /// The sqlite3 shell treats a line beginning with '.' as a dot-command, and
 /// dot-commands such as `.shell`, `.load`, and `.import` run programs. The
@@ -130,6 +131,9 @@ class SqliteConnection implements Connection {
             // with '-' could be parsed as a sqlite3 option.
             throw "SQLite: database path must not start with '-'"
         }
+        if (hasNul(cfg.path) || hasNul(cfg.binary)) {
+            throw "SQLite: the database path and shell name must not contain a NUL byte"
+        }
         let self = SqliteConnection(cfg)
         let probe = self.runProcess("SELECT sqlite_version();")
         if (!probe.ok()) {
@@ -203,6 +207,9 @@ class SqliteConnection implements Connection {
     fn run(sql: string) -> QueryResult {
         if (!this.is_open) {
             return QueryResult.fail("SQLite: connection is closed")
+        }
+        if (hasNul(sql)) {
+            return QueryResult.fail("SQLite: query text must not contain a NUL byte")
         }
         if (containsDotCommand(sql)) {
             return QueryResult.fail("SQLite: dot-commands are not allowed in SQL text")

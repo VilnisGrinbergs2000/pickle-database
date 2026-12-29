@@ -4,6 +4,44 @@ module pickle_database.bytes
 //
 // PickleScript strings are immutable UTF-8, so protocol buffers are built as
 // List<byte>. Every append function mutates the list it is given.
+//
+// Everything that reads untrusted bytes goes through `requireRange`, so a
+// truncated or hostile packet becomes a descriptive exception instead of an
+// out-of-bounds slice. Protocol frames are capped so a peer cannot force an
+// unbounded allocation.
+
+/// Largest frame any driver will ask for in one read. 256 MiB matches the
+/// PostgreSQL message cap and is far above any real result row.
+const MAX_FRAME_BYTES: int = 268435456
+
+/// Largest length-encoded string (MySQL) accepted from the wire.
+const MAX_WIRE_STRING_BYTES: int = 16777216
+
+fn truncated(what: string) -> string {
+    "protocol: truncated " + what
+}
+
+/// Throw unless `count` bytes starting at `off` are inside `data`.
+///
+/// The comparison avoids `off + count` so a huge count cannot overflow.
+fn requireRange(data: List<byte>, off: int, count: int, what: string) {
+    if (count < 0) {
+        throw "protocol: negative length for " + what
+    }
+    if (off < 0 || off > len(data) || count > len(data) - off) {
+        throw truncated(what)
+    }
+}
+
+/// Whether `text` contains a NUL byte.
+fn hasNul(text: string) -> bool {
+    for (b in bytes(text)) {
+        if ((b as int) == 0) {
+            return true
+        }
+    }
+    false
+}
 
 fn emptyBytes() -> List<byte> {
     bytes("")
@@ -24,6 +62,9 @@ fn appendStr(dst: List<byte>, text: string) {
 }
 
 fn cstring(text: string) -> List<byte> {
+    if (hasNul(text)) {
+        throw "protocol: string used as a C string must not contain a NUL byte"
+    }
     let out = bytes(text)
     out.push(0 as byte)
     out
@@ -102,26 +143,32 @@ fn u64le(value: int) -> List<byte> {
 }
 
 fn readU8(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 1, "u8")
     data[off] as int
 }
 
 fn readU16be(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 2, "u16be")
     ((data[off] as int) << 8) | (data[off + 1] as int)
 }
 
 fn readU16le(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 2, "u16le")
     (data[off] as int) | ((data[off + 1] as int) << 8)
 }
 
 fn readU24le(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 3, "u24le")
     (data[off] as int) | ((data[off + 1] as int) << 8) | ((data[off + 2] as int) << 16)
 }
 
 fn readU32be(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 4, "u32be")
     ((data[off] as int) << 24) | ((data[off + 1] as int) << 16) | ((data[off + 2] as int) << 8) | (data[off + 3] as int)
 }
 
 fn readU32le(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 4, "u32le")
     (data[off] as int) | ((data[off + 1] as int) << 8) | ((data[off + 2] as int) << 16) | ((data[off + 3] as int) << 24)
 }
 
@@ -160,16 +207,24 @@ fn readI64le(data: List<byte>, off: int) -> int {
     hi * 0x100000000 + lo
 }
 
+/// Read a NUL-terminated string. Throws when the terminator is missing, so a
+/// caller never receives an offset past the end of the buffer.
 fn readCString(data: List<byte>, off: int) -> (string, int) {
+    if (off < 0 || off >= len(data)) {
+        throw truncated("C string")
+    }
     var i = off
     while (i < len(data) && data[i] != 0) {
         i = i + 1
     }
-    let text = str(data.slice(off, i))
-    (text, i + 1)
+    if (i >= len(data)) {
+        throw "protocol: unterminated C string"
+    }
+    (str(data.slice(off, i)), i + 1)
 }
 
 fn readBytes(data: List<byte>, off: int, count: int) -> List<byte> {
+    requireRange(data, off, count, "byte range")
     data.slice(off, off + count)
 }
 
@@ -180,18 +235,19 @@ fn concat(a: List<byte>, b: List<byte>) -> List<byte> {
     out
 }
 
+/// Compare two byte lists without an early exit. Used for protocol values that
+/// must not leak their position through timing.
 fn equalsBytes(a: List<byte>, b: List<byte>) -> bool {
     if (len(a) != len(b)) {
         return false
     }
+    var diff = 0
     var i = 0
     while (i < len(a)) {
-        if (a[i] != b[i]) {
-            return false
-        }
+        diff = diff | ((a[i] as int) ^ (b[i] as int))
         i = i + 1
     }
-    true
+    diff == 0
 }
 
 fn indexOfByte(data: List<byte>, value: int) -> int {
@@ -207,7 +263,7 @@ fn indexOfByte(data: List<byte>, value: int) -> int {
 
 /// MySQL length-encoded integer. Returns (value, nextOffset); NULL is -1.
 fn readLenEncInt(data: List<byte>, off: int) -> (int, int) {
-    let first = data[off] as int
+    let first = readU8(data, off)
     if (first < 0xFB) {
         return (first, off + 1)
     }
@@ -215,14 +271,19 @@ fn readLenEncInt(data: List<byte>, off: int) -> (int, int) {
         return (-1, off + 1)
     }
     if (first == 0xFC) {
+        requireRange(data, off + 1, 2, "length-encoded integer")
         return ((data[off + 1] as int) | ((data[off + 2] as int) << 8), off + 3)
     }
     if (first == 0xFD) {
+        requireRange(data, off + 1, 3, "length-encoded integer")
         return ((data[off + 1] as int) | ((data[off + 2] as int) << 8) | ((data[off + 3] as int) << 16), off + 4)
     }
     if (first == 0xFE) {
+        requireRange(data, off + 1, 8, "length-encoded integer")
         return (readI64le(data, off + 1), off + 9)
     }
+    // 0xFF is "invalid" in the protocol; report it as NULL like 0xFB rather
+    // than reading past the packet.
     (-1, off + 1)
 }
 
@@ -259,5 +320,9 @@ fn readLenEncString(data: List<byte>, off: int) -> (string, int) {
     if (length < 0) {
         return ("", next)
     }
+    if (length > MAX_WIRE_STRING_BYTES) {
+        throw "protocol: length-encoded string exceeds the 16 MiB limit"
+    }
+    requireRange(data, next, length, "length-encoded string")
     (str(data.slice(next, next + length)), next + length)
 }

@@ -12,7 +12,7 @@ import { TlsStream } from std.tls
 import { sha1, sha256 } from std.crypto
 import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection } from pickle_database
 import { bindQuestion } from pickle_database.sql
-import { append, appendStr, cstring, u8, u16le, u32le, readU8, readU16le, readU24le, readU32le, readI32le, readI64le, readCString, readLenEncInt, readLenEncString, lenEncInt } from pickle_database.bytes
+import { append, appendStr, cstring, u8, u16le, u32le, readU8, readU16le, readU24le, readU32le, readI32le, readI64le, readCString, readLenEncInt, readLenEncString, lenEncInt, requireRange, hasNul } from pickle_database.bytes
 import { readExact, writeAll, closeQuietly } from pickle_database.wire
 
 const CLIENT_LONG_PASSWORD: int = 0x00000001
@@ -67,7 +67,7 @@ fn cachingSha2Scramble(password: string, salt: List<byte>) -> List<byte> {
     xorBytes(first, third)
 }
 
-fn authResponse(plugin: string, password: string, salt: List<byte>) -> List<byte> {
+fn authResponse(plugin: string, password: string, salt: List<byte>, secure: bool) -> List<byte> {
     if (plugin == "mysql_native_password") {
         return nativeScramble(password, salt)
     }
@@ -75,6 +75,11 @@ fn authResponse(plugin: string, password: string, salt: List<byte>) -> List<byte
         return cachingSha2Scramble(password, salt)
     }
     if (plugin == "mysql_clear_password") {
+        // The plugin sends the password verbatim. Sending it over plaintext
+        // would expose it to anyone on the path.
+        if (!secure) {
+            throw "MySQL: mysql_clear_password requires a TLS connection; add ssl-mode=REQUIRED to the URL"
+        }
         let out = bytes(password)
         out.push(0 as byte)
         return out
@@ -136,6 +141,12 @@ class MysqlConnection implements Connection {
             let empty: List<byte> = []
             return empty
         }
+        if (size == 0xFFFFFF) {
+            // A full 16 MiB packet means the payload continues in following
+            // packets. Reading only the first packet would desynchronise the
+            // connection, so refuse it explicitly.
+            throw "MySQL: multi-packet payloads above 16 MiB are not supported"
+        }
         readExact(this.stream, size)
     }
 
@@ -166,6 +177,7 @@ class MysqlConnection implements Connection {
         pos = versionPair[1]
         let threadId = readU32le(payload, pos)
         pos = pos + 4
+        requireRange(payload, pos, 8, "MySQL handshake scramble")
         let auth1 = payload.slice(pos, pos + 8)
         pos = pos + 8
         pos = pos + 1 // filler
@@ -243,7 +255,7 @@ class MysqlConnection implements Connection {
                 throw "MySQL: TLS handshake failed"
             }
         }
-        let auth = authResponse(plugin, this.cfg.password, salt)
+        let auth = authResponse(plugin, this.cfg.password, salt, this.tls_active)
         let response: List<byte> = []
         append(response, u32le(clientCaps))
         append(response, u32le(16777215))
@@ -291,7 +303,7 @@ class MysqlConnection implements Connection {
                 if (len(data) > 20) {
                     data = data.slice(0, 20)
                 }
-                let reply = authResponse(currentPlugin, this.cfg.password, data)
+                let reply = authResponse(currentPlugin, this.cfg.password, data, this.tls_active)
                 this.writePacket(reply)
             } else if (header == 0x01) {
                 // AuthMoreData, used by caching_sha2_password.
@@ -366,7 +378,11 @@ class MysqlConnection implements Connection {
         pos = name[1]
         let orgName = readLenEncString(payload, pos)
         pos = orgName[1]
-        pos = pos + 1 // length of fixed fields, always 0x0C
+        let fixedLength = readU8(payload, pos)
+        if (fixedLength != 0x0C) {
+            throw "MySQL: unexpected column definition length " + str(fixedLength)
+        }
+        pos = pos + 1
         let charset = readU16le(payload, pos)
         pos = pos + 2
         pos = pos + 4 // column length
@@ -407,6 +423,9 @@ class MysqlConnection implements Connection {
         if (!this.is_open) {
             return QueryResult.fail("MySQL: connection is closed")
         }
+        if (hasNul(sql)) {
+            return QueryResult.fail("MySQL: query text must not contain a NUL byte")
+        }
         this.seq = 0
         let query = bytes(sql)
         query.insert(0, 0x03 as byte)
@@ -434,6 +453,9 @@ class MysqlConnection implements Connection {
         }
         let countPair = readLenEncInt(first, 0)
         let columnCount = countPair[0]
+        if (columnCount < 0 || columnCount > 4096) {
+            return QueryResult.fail("MySQL: result set reports " + str(columnCount) + " columns, which is out of range")
+        }
         let metas: List<MysqlColumnMeta> = []
         var i = 0
         while (i < columnCount) {

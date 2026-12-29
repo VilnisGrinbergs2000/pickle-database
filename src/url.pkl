@@ -4,6 +4,22 @@ module pickle_database.url
 // schemes used by the drivers, userinfo, bracketed IPv6 literals, query
 // options, and percent escapes. It does not implement the whole URL RFC.
 
+import { hasNul } from pickle_database.bytes
+
+fn isSchemeChar(c: int) -> bool {
+    (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2D || c == 0x2E
+}
+
+fn hasControlByte(text: string) -> bool {
+    for (b in bytes(text)) {
+        let c = b as int
+        if (c < 0x20 || c == 0x7F) {
+            return true
+        }
+    }
+    false
+}
+
 class UrlInfo {
     var ok: bool = false
     var error: string = ""
@@ -118,9 +134,13 @@ fn parseHostPort(hostport: string, info: UrlInfo) {
             portText = hostport.substring(pos + 1, len(hostport))
         }
     }
+    if (hasControlByte(host)) {
+        info.ok = false
+        info.error = "invalid control character in host"
+        return
+    }
     info.host = host
     if (portText != "") {
-        let p = info.port
         var value = 0
         var i = 0
         while (i < len(portText)) {
@@ -173,6 +193,11 @@ fn parseUrl(url: string) -> UrlInfo {
         info.error = "empty database URL"
         return info
     }
+    if (hasNul(text)) {
+        info.ok = false
+        info.error = "database URL must not contain a NUL byte"
+        return info
+    }
     let schemeEnd = text.indexOf("://")
     var rest = ""
     var hasAuthority = false
@@ -195,6 +220,17 @@ fn parseUrl(url: string) -> UrlInfo {
     if (info.scheme == "") {
         info.ok = false
         info.error = "missing URL scheme"
+        return info
+    }
+    var schemeOk = true
+    for (b in bytes(info.scheme)) {
+        if (!isSchemeChar(b as int)) {
+            schemeOk = false
+        }
+    }
+    if (!schemeOk) {
+        info.ok = false
+        info.error = "invalid URL scheme: " + info.scheme
         return info
     }
     var query = ""

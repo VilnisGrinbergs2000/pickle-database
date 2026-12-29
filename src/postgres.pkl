@@ -15,7 +15,7 @@ import { TlsStream } from std.tls
 import { decode as hexDecode } from std.encoding.hex
 import { DbKind, DbConfig, DbValue, Column, Row, QueryResult, Connection, valueText } from pickle_database
 import { bindDollar } from pickle_database.sql
-import { append, appendStr, cstring, u8, u32be, readI32be, readU8, readU16be, readCString } from pickle_database.bytes
+import { append, appendStr, cstring, u8, u32be, readI32be, readU8, readU16be, readCString, hasNul } from pickle_database.bytes
 import { readExact, writeAll, closeQuietly } from pickle_database.wire
 import { ScramClient } from pickle_database.scram
 
@@ -205,6 +205,18 @@ fn decodeValue(oid: int, raw: List<byte>) -> DbValue {
         return DbValue.Int(parseIntText(text))
     }
     if (oid == 700 || oid == 701 || oid == 1700) {
+        // PostgreSQL prints float specials as words. Parsing them as ordinary
+        // decimals silently turned them into 0.0.
+        let lowered = text.trim().toLower()
+        if (lowered == "infinity" || lowered == "inf" || lowered == "+infinity" || lowered == "+inf") {
+            return DbValue.Float(1.0e308 * 10.0)
+        }
+        if (lowered == "-infinity" || lowered == "-inf") {
+            return DbValue.Float(-1.0e308 * 10.0)
+        }
+        if (lowered == "nan") {
+            return DbValue.Float((1.0e308 * 10.0) - (1.0e308 * 10.0))
+        }
         return DbValue.Float(parseFloatText(text))
     }
     if (oid == 17) {
@@ -254,6 +266,7 @@ class PostgresConnection implements Connection {
             if (let some(t) = wrapped) {
                 conn = t
             } else {
+                closeQuietly(raw)
                 throw "PostgreSQL: TLS handshake failed"
             }
         }
@@ -312,6 +325,9 @@ class PostgresConnection implements Connection {
                 if (code == 0) {
                     // AuthenticationOk
                 } else if (code == 3) {
+                    if (!this.cfg.tls) {
+                        throw "PostgreSQL: the server asked for a cleartext password on an unencrypted connection; use sslmode=require/verify-full or scram-sha-256"
+                    }
                     sendPassword(this.stream, this.cfg.password)
                 } else if (code == 5) {
                     throw "PostgreSQL: server requested MD5 authentication; set password_encryption = 'scram-sha-256' on the server"
@@ -388,10 +404,17 @@ class PostgresConnection implements Connection {
         if (!this.is_open) {
             return QueryResult.fail("PostgreSQL: connection is closed")
         }
+        if (hasNul(sql)) {
+            // The simple-query message is a C string; a NUL would truncate it
+            // and leave the protocol out of step.
+            return QueryResult.fail("PostgreSQL: query text must not contain a NUL byte")
+        }
         sendSimpleQuery(this.stream, sql)
-        let names: List<string> = []
-        let oids: List<int> = []
-        let typed: List<string> = []
+        // Each result set gets fresh lists. Clearing shared lists would empty
+        // the names of rows already collected from an earlier statement.
+        var names: List<string> = []
+        var oids: List<int> = []
+        var typed: List<string> = []
         let rows: List<Row> = []
         var affected = 0
         var error = ""
@@ -402,9 +425,9 @@ class PostgresConnection implements Connection {
             let body = message[1]
             if (kind == 0x54) {
                 // RowDescription: a new result set starts here.
-                names.clear()
-                oids.clear()
-                typed.clear()
+                names = []
+                oids = []
+                typed = []
                 let count = readU16be(body, 0)
                 var pos = 2
                 var i = 0

@@ -11,7 +11,15 @@ module pickle_database.bson
 import { Json, parse, stringify } from std.json
 import { encode, decode } from std.encoding.base64
 import { encode as hexEncode, decode as hexDecode } from std.encoding.hex
-import { append, appendByte, appendStr, cstring, u32le, u64le, readU8, readI32le, readI64le, readCString } from pickle_database.bytes
+import { append, appendByte, appendStr, cstring, u32le, u64le, readU8, readI32le, readI64le, readCString, requireRange, hasNul } from pickle_database.bytes
+
+/// Documents and strings larger than this are rejected before allocation.
+/// MongoDB itself caps a document at 16 MiB.
+const MAX_BSON_DOC_BYTES: int = 16777216
+const MAX_BSON_STRING_BYTES: int = 16777216
+
+/// Replies are parsed recursively; a hostile server must not exhaust the stack.
+const MAX_BSON_DEPTH: int = 64
 
 enum Bson {
     Null
@@ -197,6 +205,9 @@ fn encodeDoc(fields: List<BsonField>) -> List<byte> {
     let out: List<byte> = []
     appendInt32(out, 0)
     for (field in fields) {
+        if (hasNul(field.key)) {
+            throw "BSON: field names must not contain a NUL byte"
+        }
         out.push(typeCode(field.value) as byte)
         append(out, cstring(field.key))
         append(out, encodeValue(field.value))
@@ -274,12 +285,14 @@ fn encodeValue(v: Bson) -> List<byte> {
             out
         }
         case Bson.ObjectId(hex) -> {
+            if (len(hex) != 24 || !isHexText(hex)) {
+                throw "BSON: ObjectId must be 24 hexadecimal characters"
+            }
             let decoded = hexDecode(hex)
             if (let some(data) = decoded) {
                 data
             } else {
-                let empty: List<byte> = []
-                empty
+                throw "BSON: ObjectId is not valid hexadecimal"
             }
         }
         case Bson.Date(ms) -> u64le(ms)
@@ -296,31 +309,75 @@ fn encodeValue(v: Bson) -> List<byte> {
             out
         }
         case Bson.Decimal(hex) -> {
+            if (len(hex) != 32 || !isHexText(hex)) {
+                throw "BSON: Decimal128 values must be 32 hexadecimal characters"
+            }
             let decoded = hexDecode(hex)
             if (let some(data) = decoded) {
                 data.slice(0, 16)
             } else {
-                let empty: List<byte> = []
-                var k = 0
-                while (k < 16) {
-                    empty.push(0 as byte)
-                    k = k + 1
-                }
-                empty
+                throw "BSON: Decimal128 value is not valid hexadecimal"
             }
         }
     }
 }
 
-fn readStringAt(data: List<byte>, off: int) -> (string, int) {
+fn isHexText(text: string) -> bool {
+    let raw = bytes(text)
+    var i = 0
+    while (i < len(raw)) {
+        if (hexDigit(raw[i] as int) < 0) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Validate a document header and return the offset just past the document.
+/// The declared size must fit in `data`, stay under the 16 MiB limit, and end
+/// with the NUL terminator the BSON grammar requires.
+fn docEnd(data: List<byte>, off: int) -> int {
+    requireRange(data, off, 5, "BSON document header")
     let size = readI32le(data, off)
-    let text = str(data.slice(off + 4, off + 4 + size - 1))
-    (text, off + 4 + size)
+    if (size < 5) {
+        throw "BSON: invalid document length " + str(size)
+    }
+    if (size > MAX_BSON_DOC_BYTES) {
+        throw "BSON: document exceeds the 16 MiB limit"
+    }
+    requireRange(data, off, size, "BSON document")
+    if ((data[off + size - 1] as int) != 0) {
+        throw "BSON: document is not NUL terminated"
+    }
+    off + size
+}
+
+fn readStringAt(data: List<byte>, off: int) -> (string, int) {
+    requireRange(data, off, 4, "BSON string header")
+    let size = readI32le(data, off)
+    if (size < 1) {
+        throw "BSON: invalid string length " + str(size)
+    }
+    if (size > MAX_BSON_STRING_BYTES) {
+        throw "BSON: string exceeds the 16 MiB limit"
+    }
+    requireRange(data, off + 4, size, "BSON string")
+    if ((data[off + 4 + size - 1] as int) != 0) {
+        throw "BSON: string is not NUL terminated"
+    }
+    (str(data.slice(off + 4, off + 4 + size - 1)), off + 4 + size)
 }
 
 fn decodeDocAt(data: List<byte>, off: int) -> (Bson, int) {
-    let size = readI32le(data, off)
-    let end = off + size
+    decodeDocAtDepth(data, off, 0)
+}
+
+fn decodeDocAtDepth(data: List<byte>, off: int, depth: int) -> (Bson, int) {
+    if (depth > MAX_BSON_DEPTH) {
+        throw "BSON: document nesting exceeds the depth limit of " + str(MAX_BSON_DEPTH)
+    }
+    let end = docEnd(data, off)
     var pos = off + 4
     let fields: List<BsonField> = []
     while (pos < end - 1) {
@@ -329,15 +386,25 @@ fn decodeDocAt(data: List<byte>, off: int) -> (Bson, int) {
         let keyPair = readCString(data, pos)
         let key = keyPair[0]
         pos = keyPair[1]
-        let decoded = decodeValue(kind, data, pos)
+        let decoded = decodeValue(kind, data, pos, depth + 1)
+        let next = decoded[1]
+        if (next < pos) {
+            throw "BSON: element length moved the reader backwards"
+        }
+        if (next > end - 1) {
+            throw "BSON: element runs past the end of its document"
+        }
         fields.push(BsonField(key, decoded[0]))
-        pos = decoded[1]
+        pos = next
+    }
+    if (pos != end - 1) {
+        throw "BSON: document length does not match its contents"
     }
     (Bson.Doc(fields), end)
 }
 
-fn decodeArrayAt(data: List<byte>, off: int) -> (Bson, int) {
-    let decoded = decodeDocAt(data, off)
+fn decodeArrayAt(data: List<byte>, off: int, depth: int) -> (Bson, int) {
+    let decoded = decodeDocAtDepth(data, off, depth)
     let end = decoded[1]
     match (decoded[0]) {
         case Bson.Doc(fields) -> {
@@ -355,6 +422,7 @@ fn decodeArrayAt(data: List<byte>, off: int) -> (Bson, int) {
 }
 
 fn reverse8(data: List<byte>, off: int) -> List<byte> {
+    requireRange(data, off, 8, "BSON double")
     let out: List<byte> = []
     var i = 7
     while (i >= 0) {
@@ -364,7 +432,7 @@ fn reverse8(data: List<byte>, off: int) -> List<byte> {
     out
 }
 
-fn decodeValue(kind: int, data: List<byte>, off: int) -> (Bson, int) {
+fn decodeValue(kind: int, data: List<byte>, off: int, depth: int) -> (Bson, int) {
     if (kind == 0x01) {
         return (Bson.Double(bitsFloat(reverse8(data, off), 0)), off + 8)
     }
@@ -373,26 +441,37 @@ fn decodeValue(kind: int, data: List<byte>, off: int) -> (Bson, int) {
         return (Bson.Str(pair[0]), pair[1])
     }
     if (kind == 0x03) {
-        return decodeDocAt(data, off)
+        return decodeDocAtDepth(data, off, depth)
     }
     if (kind == 0x04) {
-        return decodeArrayAt(data, off)
+        return decodeArrayAt(data, off, depth)
     }
     if (kind == 0x05) {
+        requireRange(data, off, 5, "BSON binary header")
         let size = readI32le(data, off)
+        if (size < 0) {
+            throw "BSON: invalid binary length " + str(size)
+        }
         let subtype = readU8(data, off + 4)
         var start = off + 5
         var count = size
         if (subtype == 0x02) {
+            // Deprecated binary subtype: the payload length is repeated.
+            requireRange(data, start, 4, "BSON binary length")
             count = readI32le(data, start)
+            if (count < 0 || count != size - 4) {
+                throw "BSON: inconsistent legacy binary length"
+            }
             start = start + 4
         }
+        requireRange(data, start, count, "BSON binary payload")
         return (Bson.Bin(subtype, data.slice(start, start + count)), off + 5 + size)
     }
     if (kind == 0x06) {
         return (Bson.Undefined, off)
     }
     if (kind == 0x07) {
+        requireRange(data, off, 12, "BSON ObjectId")
         return (Bson.ObjectId(hexEncode(data.slice(off, off + 12))), off + 12)
     }
     if (kind == 0x08) {
@@ -411,6 +490,7 @@ fn decodeValue(kind: int, data: List<byte>, off: int) -> (Bson, int) {
     }
     if (kind == 0x0C) {
         let pair = readStringAt(data, off)
+        requireRange(data, pair[1], 12, "BSON DBPointer")
         return (Bson.Str(pair[0]), pair[1] + 12)
     }
     if (kind == 0x0D || kind == 0x0E) {
@@ -418,7 +498,12 @@ fn decodeValue(kind: int, data: List<byte>, off: int) -> (Bson, int) {
         return (Bson.Str(pair[0]), pair[1])
     }
     if (kind == 0x0F) {
+        requireRange(data, off, 4, "BSON code with scope")
         let total = readI32le(data, off)
+        if (total < 14) {
+            throw "BSON: invalid code-with-scope length " + str(total)
+        }
+        requireRange(data, off, total, "BSON code with scope")
         return (Bson.Str("<code with scope>"), off + total)
     }
     if (kind == 0x10) {
@@ -433,6 +518,7 @@ fn decodeValue(kind: int, data: List<byte>, off: int) -> (Bson, int) {
         return (Bson.Long(readI64le(data, off)), off + 8)
     }
     if (kind == 0x13) {
+        requireRange(data, off, 16, "BSON Decimal128")
         return (Bson.Decimal(hexEncode(data.slice(off, off + 16))), off + 16)
     }
     if (kind == 0x7F) {
@@ -594,6 +680,9 @@ fn fromJson(v: Json) -> Bson {
 fn fromJsonObject(fields: Map<string, Json>) -> Bson {
     if (len(fields) == 1) {
         if (let some(oid) = fieldText(fields, "$oid")) {
+            if (len(oid) != 24 || !isHexText(oid)) {
+                throw "BSON: $oid must be 24 hexadecimal characters"
+            }
             return Bson.ObjectId(oid)
         }
         if (fields.has("$date")) {
@@ -619,6 +708,13 @@ fn fromJsonObject(fields: Map<string, Json>) -> Bson {
             return Bson.Double(parseFloatText(raw).unwrapOr(0.0))
         }
         if (let some(raw) = fieldText(fields, "$numberDecimal")) {
+            // A Decimal128 payload cannot be produced from decimal text
+            // without a decimal codec, and encoding arbitrary text silently
+            // produced an invalid 16-byte value. Require the 32-digit BSON
+            // representation instead of corrupting the write.
+            if (len(raw) != 32 || !isHexText(raw)) {
+                throw "BSON: $numberDecimal must be the 32 hexadecimal characters of a Decimal128 value"
+            }
             return Bson.Decimal(raw)
         }
         if (fields.has("$binary")) {
@@ -759,11 +855,11 @@ fn toJson(v: Bson) -> string {
         case Bson.Bin(subtype, data) -> {
             "{{\"$binary\":{{\"base64\":\"" + encode(data) + "\",\"subType\":\"" + hexByte(subtype) + "\"}}}}"
         }
-        case Bson.ObjectId(hex) -> "{{\"$oid\":\"" + hex + "\"}}"
+        case Bson.ObjectId(hex) -> "{{\"$oid\":\"" + jsonEscape(hex) + "\"}}"
         case Bson.Date(ms) -> "{{\"$date\":{{\"$numberLong\":\"" + str(ms) + "\"}}}}"
         case Bson.Timestamp(t, i) -> "{{\"$timestamp\":{{\"t\":" + str(t) + ",\"i\":" + str(i) + "}}}}"
         case Bson.Regex(pattern, flags) -> "{{\"$regularExpression\":{{\"pattern\":\"" + jsonEscape(pattern) + "\",\"options\":\"" + jsonEscape(flags) + "\"}}}}"
-        case Bson.Decimal(hex) -> "{{\"$numberDecimal\":\"" + hex + "\"}}"
+        case Bson.Decimal(hex) -> "{{\"$numberDecimal\":\"" + jsonEscape(hex) + "\"}}"
         case Bson.MinKey -> "{{\"$minKey\":1}}"
         case Bson.MaxKey -> "{{\"$maxKey\":1}}"
     }

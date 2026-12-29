@@ -5,14 +5,47 @@ MySQL, MariaDB, PostgreSQL, SQLite, and MongoDB. They share one small
 interface and use nothing outside the standard library.
 
 - **Package:** `vilnisgrinbergs2000/pickle-database`
-- **Version:** 0.1.0
+- **Version:** 0.1.1
 - **License:** MIT
+- **Toolchain:** PickleScript 0.4.2 or newer (`pickle 0.4.2`)
 
 ## Install
 
 ```sh
 pklc add vilnisgrinbergs2000/pickle-database
 ```
+
+## Configuration and secrets
+
+PickleScript compiles your code, not your configuration. `pklc build` writes a
+self-contained executable, but a database URL is just a string that `open()`
+receives at run time. Keep it in a `.env` file (read with
+[`pickle-env`](https://picklescript.xyz/packages/vilnisgrinbergs2000/pickle-env))
+or in a real environment variable:
+
+```pickle
+import { load } from pickle_env
+import { open } from pickle_database
+
+fn main() {
+    let env = load(".env")
+    let conn = open(env.getOr("DATABASE_URL", ""))
+    // ...
+}
+```
+
+Changing `DATABASE_URL` in `.env` takes effect on the next start, with no
+rebuild. Two consequences matter:
+
+- **Never compile a credential into source.** A URL written as a literal lives
+  in the binary, where anyone who has the file can read it.
+- **The process needs the file at run time.** Start the binary from the
+  application directory, pass an absolute path, or inject real environment
+  variables from the service manager. A compiled binary does not carry `.env`
+  with it.
+
+When no scheme is given, a bare path is treated as SQLite, so
+`sqlite:///C:/data/app.db` and `C:/data/app.db` both work.
 
 ## Quick start
 
@@ -64,7 +97,7 @@ Query parameters that every driver understands:
 
 | Parameter | Meaning |
 | --- | --- |
-| `sslmode`, `ssl-mode`, `ssl_mode` | `disable` turns TLS off. Anything else turns it on. `verify-ca` and `verify-full` also verify the certificate. |
+| `sslmode`, `ssl-mode`, `ssl_mode` | `disable` turns TLS off. Anything else turns it on. `verify-ca` and `verify-full` also verify the certificate; `require` encrypts without verifying, exactly like libpq. Prefer `verify-full`. |
 | `tls`, `ssl` | Boolean form of `sslmode`. |
 | `tls_verify`, `ssl_verify` | Whether to verify the server certificate (default `true`). |
 | `timeout_ms` | Connect and socket timeout in milliseconds (default `10000`). |
@@ -183,6 +216,8 @@ MongoDB documents in extended JSON. The package does not parse it for you.
 - Supports cleartext, SCRAM-SHA-256, and `AuthenticationOk`. MD5 is rejected
   because the standard library has no MD5, so set
   `password_encryption = 'scram-sha-256'` on the server.
+- A cleartext-password request is refused unless the connection is wrapped in
+  TLS, so the password never crosses the network unprotected.
 - After connecting, the driver sets `standard_conforming_strings = on`,
   `client_encoding = UTF8`, and `bytea_output = hex`. It checks the first one
   and refuses to bind literals if the server ignored it.
@@ -198,6 +233,7 @@ MongoDB documents in extended JSON. The package does not parse it for you.
 - Supports `mysql_native_password` and `caching_sha2_password`. The fast path of
   `caching_sha2_password` works without TLS. Full authentication needs TLS, and
   the driver will not send a password in the clear without it.
+- `mysql_clear_password` is refused unless the connection is wrapped in TLS.
 - Multi-statements are off, so one call runs one statement.
 - Columns with the binary charset become `DbValue.Bytes`. Other character
   columns become `DbValue.Text`, and `JSON` becomes `DbValue.Json`.
@@ -274,8 +310,18 @@ that values come from users or the network.
   but arbitrary SQL can still call dangerous server functions. Pass untrusted
   values as parameters, not as SQL.
 - **NUL bytes are rejected** in the user, password, host, database, path,
-  `authSource`, and `application_name` URL fields. A NUL cannot cut a protocol
-  string short.
+  `authSource`, and `application_name` URL fields, in query text, and in text
+  and JSON parameters. A NUL cannot cut a protocol string short or split a
+  statement. Use `DbValue.Bytes` for binary data.
+- **Wire input is bound-checked.** Every length in a BSON document, MySQL
+  packet, and PostgreSQL message is validated before it is used. Documents are
+  capped at 16 MiB, strings at 16 MiB, nesting at 64 levels, MySQL result sets
+  at 4096 columns, and replies at 256 MiB (PostgreSQL) or 64 MiB (MongoDB). A
+  truncated or hostile reply raises a descriptive error instead of reading out
+  of bounds or looping.
+- **SCRAM is strict.** The server nonce must extend the client nonce, the salt
+  is size-checked, `m=` mandatory extensions are rejected, and iteration counts
+  below the RFC 7677 floor of 4096 are refused.
 - **SQLite shell escapes are blocked.** `-safe` disables dot-commands and
   extension loading, and the final bound SQL is checked for lines starting with
   `.`. That blocks `.shell`, `.load`, `.import`, and friends even when they
@@ -292,8 +338,9 @@ that values come from users or the network.
   MySQL packets are capped by the protocol's 24-bit length.
 - **TLS is opt-in.** Local servers usually have no certificate, so TLS stays off
   until `sslmode` or `tls` asks for it. When it is on, certificate verification
-  is on by default. Do not send credentials over a network you do not trust
-  without TLS.
+  is on by default (`sslmode=require` is the libpq-compatible exception). Do not
+  send credentials over a network you do not trust without TLS; the drivers
+  refuse cleartext-password authentication outside TLS for that reason.
 
 Server errors are returned in `QueryResult.error`. They can include schema names
 and query fragments, so treat them as developer diagnostics rather than text for
@@ -305,12 +352,20 @@ end users.
 pklc test
 ```
 
-The unit tests cover URL parsing, SQL literal binding, BSON, and SCRAM.
+The unit tests cover URL parsing, SQL literal binding, BSON, SCRAM, and the
+hardening paths in `tests/security_test.pkl` (truncated documents, oversized
+lengths, deep nesting, NUL rejection, weak SCRAM parameters).
 Integration tests read `tests/live.env` (there is an example next to it) and
 skip any engine whose URL is empty or unreachable. That means the suite is safe
 to run on a machine without databases.
 
 For SQLite, put `sqlite3` on `PATH` or that test will skip.
+
+`pklc check src\lib.pkl` is not a useful command for this package: the root
+module imports the drivers and the drivers import the root for the shared
+types, so the checker loads the root twice and reports E0201 for its
+declarations. `pklc test` and `pklc run` build the same graph correctly. The
+same limitation applies to the driver modules, which sit in that cycle.
 
 ## License
 

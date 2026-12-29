@@ -5,9 +5,12 @@ module pickle_database.wire
 // readExact, so this module adds the exact-length loop the protocols need.
 
 import * from std.net
-import { append } from pickle_database.bytes
+import { append, MAX_FRAME_BYTES } from pickle_database.bytes
 
 fn readExact(conn: Conn, count: int) -> List<byte> {
+    if (count < 0 || count > MAX_FRAME_BYTES) {
+        throw "connection read of " + str(count) + " bytes is out of range"
+    }
     let out: List<byte> = []
     var need = count
     while (need > 0) {
@@ -15,6 +18,9 @@ fn readExact(conn: Conn, count: int) -> List<byte> {
         if (let some(data) = chunk) {
             if (len(data) == 0) {
                 throw "connection closed while reading " + str(count) + " bytes"
+            }
+            if (len(data) > need) {
+                throw "connection returned more bytes than requested"
             }
             append(out, data)
             need = need - len(data)
